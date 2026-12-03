@@ -55,9 +55,12 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final int TRIGGER_REMAIN = 5;
     private static String currentKey = "";
     private static int lastAnnouncedRemain = -1;
+    private static int lastGpsBlockRemain = -1;
     private static final String VOICE_COUNTDOWN = "countdown";
     private static final String VOICE_GREENSOON = "greensoon";
     private static final String VOICE_DING = "ding";
+    // 缓存版本：asset 内容变更时必须递增，否则高德 cache 里旧的男声音频会被命中
+    private static final String VOICE_CACHE_VER = "v4";
     private static String voiceMode = VOICE_COUNTDOWN;
     private static int activeStreamType = -1;   // 当前用于播报判断的红绿灯流
     // 高德 26034.countDownStatus 是地图显示用的权威秒数；26403 的 stime/etime
@@ -100,6 +103,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static boolean speakEnabled = true;   // 配置为空即默认启用
     private static boolean gpsSpeedGate = false;  // 勾选后仅低速(<3km/h)播报
     private static final float GPS_MAX_SPEED_MPS = 3f / 3.6f;
+    private static MediaPlayer mediaPlayer;   // 单例，避免重叠播放
     private static LocationManager locationManager;
     private static volatile float lastSpeedMps = -1f;
     private static volatile long lastSpeedMs = 0L;
@@ -117,7 +121,8 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.0.3 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.0.5 " + now());
+                    clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
                     startLocationUpdates();
@@ -127,21 +132,20 @@ public final class HookMain implements IXposedHookLoadPackage {
                     // 之后随高德环境自然切换，用户无需手动设置。
                     if (!"1".equals(prop("debug.amap.noforce"))) {
                         final Handler fh = new Handler(Looper.getMainLooper());
-                        final int[] cycles = {0};
                         Runnable forceTask = new Runnable() {
                             @Override
                             public void run() {
                                 readConfig();
                                 boolean ke4, vd1, any;
-                                synchronized (hooked) {
+                                synchronized (registered) {
                                     ke4 = registered.contains("ke4$a");
                                     vd1 = registered.contains("vd1$a");
                                 }
                                 any = ke4 || vd1;
                                 if (!any) {
-                                    // 交替激活：奇数轮 ke4、偶数轮 vd1，兼顾两种环境。
-                                    if ((cycles[0] & 1) == 0) forceKe4(); else forceVd1();
-                                    cycles[0]++;
+                                    // 只主动激活 ke4（真机验证可用）。vd1 由高德在
+                                    // CarWith 环境自行注册，主动 force what=6 会引发高德报错。
+                                    forceKe4();
                                     fh.postDelayed(this, 4000);
                                 } else {
                                     appendLog("receiver registered (ke4=" + ke4 + " vd1=" + vd1
@@ -257,8 +261,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             boolean selected = isSelected(type, from);
             if (!selected && !scanAllStreams) return; // 非勾选流直接丢弃，降低处理时间
 
-            eventCount++;
-            report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount));
+            eventCount++; // 每帧写 SharedPreferences 太频繁，统一由定时刷新上报
 
             boolean light = isLightEvent(type, json);
             recordStream(type, from, light, json);
@@ -452,23 +455,26 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static void handleCountdown(String key, int remain, String from, int type) {
         if (remain <= 0) return;
         if (remain > TRIGGER_REMAIN) {
-            synchronized (HookMain.class) {
-                if (currentKey.equals(key)) lastAnnouncedRemain = -1;
-            }
+            resetCountdown(key);
             return;
         }
-        if (!gpsAllowsSpeak()) {
-            appendLog("GPS speed gate blocked speak, speedKmh=" + String.format(Locale.getDefault(),
-                    "%.1f", Math.max(0f, lastSpeedMps) * 3.6f));
-            return;
-        }
+        // 先做去重，只有“本轮确实要播报”时才检查 GPS，避免每帧刷日志
         synchronized (HookMain.class) {
             if (!currentKey.equals(key)) {
                 currentKey = key;
                 lastAnnouncedRemain = -1;
             }
             if (remain != TRIGGER_REMAIN || lastAnnouncedRemain == TRIGGER_REMAIN) return;
+            if (!gpsAllowsSpeak()) {
+                if (lastGpsBlockRemain != remain) {
+                    lastGpsBlockRemain = remain;
+                    appendLog("GPS gate blocked, speedKmh=" + String.format(Locale.getDefault(),
+                            "%.1f", Math.max(0f, lastSpeedMps) * 3.6f));
+                }
+                return;
+            }
             lastAnnouncedRemain = TRIGGER_REMAIN;
+            lastGpsBlockRemain = -1;
             activeStreamType = type; // 首页只显示实际触发播报的那条流
         }
         String d = "红灯剩余 " + TRIGGER_REMAIN + " 秒，播放一次提醒，来源 "
@@ -490,11 +496,7 @@ public final class HookMain implements IXposedHookLoadPackage {
         forceState(1, false, "ke4");
     }
 
-    /** 车机互联状态机 what=6 -> vd1$a 注册（CarWith/车机环境使用）。 */
-    private static void forceVd1() {
-        forceState(6, true, "vd1");
-    }
-
+    /** 主动激活状态机 what=1 -> ke4$a 注册（普通手机导航）。 */
     private static void forceState(int what, boolean newService, String label) {
         try {
             ClassLoader cl = ctx.getClassLoader();
@@ -564,29 +566,57 @@ public final class HookMain implements IXposedHookLoadPackage {
         }
     }
 
+    /** 删除旧版本遗留的无版本缓存（如早期男声 countdown/voice_*.mp3）。 */
+    private static void clearStaleVoiceCache() {
+        if (ctx == null) return;
+        try {
+            File[] files = ctx.getCacheDir().listFiles();
+            if (files == null) return;
+            String keep = "amaplightvoice_" + VOICE_CACHE_VER + "_";
+            int n = 0;
+            for (File f : files) {
+                String name = f.getName();
+                if (name.startsWith("amaplightvoice_") && !name.startsWith(keep)
+                        && name.endsWith(".mp3")) {
+                    if (f.delete()) n++;
+                }
+            }
+            appendLog("cleared " + n + " stale voice cache(s)");
+        } catch (Throwable t) {
+            appendLog("clear voice cache failed: " + t);
+        }
+    }
+
     /** 纯 MEDIA 通道播放一次选定语音，跟随外放/耳机/蓝牙/CarWith，不强制外放。 */
-    private static void speak() {
+    private static synchronized void speak() {
         if (!speakEnabled || ctx == null) return;
         String asset;
         if (VOICE_DING.equals(voiceMode)) asset = "voice_ding.mp3";
         else if (VOICE_GREENSOON.equals(voiceMode)) asset = "voice_greensoon.mp3";
         else asset = "voice_countdown.mp3";
         try {
-            File f = new File(ctx.getCacheDir(), "amaplightvoice_" + asset);
+            File f = new File(ctx.getCacheDir(), "amaplightvoice_" + VOICE_CACHE_VER + "_" + asset);
             if (!f.exists() || f.length() == 0) {
                 InputStream in = openAsset(asset);
                 if (in == null) {
                     log("asset not found: " + asset);
                     return;
                 }
-                OutputStream out = new FileOutputStream(f);
-                byte[] buf = new byte[8192];
-                int r;
-                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
-                out.close();
-                in.close();
+                try (OutputStream out = new FileOutputStream(f)) {
+                    byte[] buf = new byte[8192];
+                    int r;
+                    while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                } finally {
+                    try { in.close(); } catch (Throwable ignored) { }
+                }
+            }
+            // 先释放上一次播放，避免多个事件重叠播报
+            if (mediaPlayer != null) {
+                try { mediaPlayer.reset(); mediaPlayer.release(); } catch (Throwable ignored) { }
+                mediaPlayer = null;
             }
             MediaPlayer mp = new MediaPlayer();
+            mediaPlayer = mp;
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -595,13 +625,20 @@ public final class HookMain implements IXposedHookLoadPackage {
             mp.setDataSource(f.getAbsolutePath());
             mp.setOnCompletionListener(player -> {
                 try { player.release(); } catch (Throwable ignored) { }
+                synchronized (HookMain.class) {
+                    if (mediaPlayer == player) mediaPlayer = null;
+                }
             });
             mp.setOnErrorListener((player, what, extra) -> {
                 try { player.release(); } catch (Throwable ignored) { }
+                synchronized (HookMain.class) {
+                    if (mediaPlayer == player) mediaPlayer = null;
+                }
                 return true;
             });
-            mp.prepare();
-            mp.start();
+            // 必须先设 listener 再 prepareAsync，否则本地文件准备过快会错过回调
+            mp.setOnPreparedListener(MediaPlayer::start);
+            mp.prepareAsync(); // 异步准备，不阻塞事件回调线程（可能是主线程）
             speakCount++;
             report(StatusProvider.STATUS_URI, "speak", String.valueOf(speakCount));
             log("played " + asset + " (voiceMode=" + voiceMode + ") on MEDIA only");
@@ -637,6 +674,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             }
             if (text.length() > 24000) text = text.substring(text.length() - 24000);
             report(StatusProvider.STATUS_URI, "events", text);
+            report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount));
             report(StatusProvider.STATUS_URI, "tick", now());
             // 3) 数据流目录（所有捕获到的 eventType）
             report(StatusProvider.STREAMS_URI, "catalog", buildCatalog());
@@ -647,23 +685,26 @@ public final class HookMain implements IXposedHookLoadPackage {
     /** 序列化所有数据流为 JSON 数组，供 UI 数据流管理页展示。 */
     private static String buildCatalog() {
         JSONArray arr = new JSONArray();
-        try {
-            synchronized (streams) {
-                for (StreamStat st : streams.values()) {
-                    JSONObject o = new JSONObject();
-                    o.put("type", st.type);
-                    o.put("name", streamName(st.type));
-                    o.put("source", st.source);
-                    o.put("light", st.light);
-                    o.put("remain", st.currentRemain); // 当前读到的倒计时秒数，-1=无
-                    o.put("monitored", isSelected(st.type, st.source));
-                    o.put("sample", st.sample);
-                    o.put("ageSec", st.lastMs > 0
-                            ? (System.currentTimeMillis() - st.lastMs) / 1000L : -1);
-                    arr.put(o);
-                }
+        // 先在 streams 锁内做快照，再在锁外序列化，避免持锁时嵌套调用 isSelected 造成锁顺序死锁
+        java.util.List<StreamStat> snapshot = new java.util.ArrayList<>();
+        synchronized (streams) {
+            snapshot.addAll(streams.values());
+        }
+        long nowMs = System.currentTimeMillis();
+        for (StreamStat st : snapshot) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("type", st.type);
+                o.put("name", streamName(st.type));
+                o.put("source", st.source);
+                o.put("light", st.light);
+                o.put("remain", st.currentRemain); // 当前读到的倒计时秒数，-1=无
+                o.put("monitored", isSelected(st.type, st.source));
+                o.put("sample", st.sample);
+                o.put("ageSec", st.lastMs > 0 ? (nowMs - st.lastMs) / 1000L : -1);
+                arr.put(o);
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         // 附加状态行：车机互联状态 / 接收器注册状态 / 配置
         JSONObject sys = new JSONObject();
@@ -845,7 +886,6 @@ public final class HookMain implements IXposedHookLoadPackage {
                     JSONObject fake = new JSONObject(
                             "{\"eventType\":26034,\"lightStatus\":3,\"countDownStatus\":5}");
                     eventCount++;
-                    report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount));
                     parseLightJson(fake, from);
                 } catch (Throwable ignored) {
                 }

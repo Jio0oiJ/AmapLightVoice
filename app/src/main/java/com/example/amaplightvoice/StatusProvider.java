@@ -96,7 +96,7 @@ public final class StatusProvider extends ContentProvider {
             if (v != null) e.putString(key, v);
         }
         e.apply();
-        if (getContext() != null) getContext().getContentResolver().notifyChange(uri, null);
+        // UI 用每秒轮询，无 ContentObserver 注册，notifyChange 是无效开销
         return uri;
     }
 
@@ -111,7 +111,6 @@ public final class StatusProvider extends ContentProvider {
     public int delete(Uri uri, String selection, String[] selectionArgs) {
         if (MATCHER.match(uri) == UriMatcher.NO_MATCH) return 0;
         storeFor(uri).edit().clear().apply();
-        if (getContext() != null) getContext().getContentResolver().notifyChange(uri, null);
         return 1;
     }
 
