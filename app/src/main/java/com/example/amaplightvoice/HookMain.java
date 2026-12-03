@@ -1,0 +1,903 @@
+package com.example.amaplightvoice;
+
+import android.app.Application;
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.media.AudioAttributes;
+import android.media.MediaPlayer;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+public final class HookMain implements IXposedHookLoadPackage {
+
+    private static final String TAG = "AmapLightVoice";
+    private static final String TARGET = "com.autonavi.minimap";
+    private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
+
+    private static final Set<String> hooked = new HashSet<>();
+    private static final Set<String> registered = new HashSet<>();
+    private static final ArrayDeque<String> eventLog = new ArrayDeque<>();
+    private static Context ctx;
+
+    // 播报状态：红灯剩余 5 秒时只播放一次选定语音（预留“倒计时”三字与播放延时）
+    private static final int TRIGGER_REMAIN = 5;
+    private static String currentKey = "";
+    private static int lastAnnouncedRemain = -1;
+    private static final String VOICE_COUNTDOWN = "countdown";
+    private static final String VOICE_GREENSOON = "greensoon";
+    private static final String VOICE_DING = "ding";
+    private static String voiceMode = VOICE_COUNTDOWN;
+    private static int activeStreamType = -1;   // 当前用于播报判断的红绿灯流
+    // 高德 26034.countDownStatus 是地图显示用的权威秒数；26403 的 stime/etime
+    // 用本机时间相减实测比地图大 2~3 秒。默认先减 2 秒与地图对齐；若 26034
+    // 同时出现，再用两者差值微调（仍限制在 ±10 秒内）。
+    private static final int DEFAULT_CLOCK_OFFSET_SEC = -2;
+    private static int authorityRemain = -1;
+    private static long authorityMs = 0;
+    private static int clockOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
+    // 手动校正：manual 模式下 26034 不再自学习，直接用 UI 设置的秒数
+    private static boolean manualOffsetMode = false;
+    private static int manualOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
+    // 当前灯态：red / green / yellow / ""，供首页数字着色
+    private static String currentLightState = "";
+    private static int eventCount;
+    private static int speakCount;
+    private static boolean injected;
+    private static boolean forced;
+    private static ScheduledExecutorService flushScheduler;
+
+    // 数据流目录：eventType -> 统计
+    private static final Map<Integer, StreamStat> streams = new LinkedHashMap<>();
+    private static final class StreamStat {
+        int type;
+        String source = "";
+        boolean light;
+        int count;
+        int currentRemain = -1;   // 当前读到的倒计时秒数，-1 表示无
+        String sample = "";
+        long lastMs;
+    }
+
+    // 用户配置（从 /config 读取）；默认只监控红绿灯流
+    private static final Set<String> selectedStreams = new HashSet<>();
+    static {
+        selectedStreams.add("26034");
+        selectedStreams.add("26403");
+        selectedStreams.add("26035");
+    }
+    private static boolean speakEnabled = true;   // 配置为空即默认启用
+    private static boolean gpsSpeedGate = false;  // 勾选后仅低速(<3km/h)播报
+    private static final float GPS_MAX_SPEED_MPS = 3f / 3.6f;
+    private static LocationManager locationManager;
+    private static volatile float lastSpeedMps = -1f;
+    private static volatile long lastSpeedMs = 0L;
+    private static volatile boolean scanAllStreams = false; // 仅二级配置页打开时为 true
+    private static boolean configLoaded = false;
+
+    @Override
+    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lp) throws Throwable {
+        if (!TARGET.equals(lp.packageName)) return;
+        if (!TARGET.equals(lp.processName)) return; // 只在主进程，避免重复播报
+
+        XposedHelpers.findAndHookMethod(Application.class, "onCreate", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) throws Throwable {
+                if (ctx == null && p.thisObject instanceof Context) {
+                    ctx = (Context) p.thisObject;
+                    log("Application onCreate, context ready");
+                    report(StatusProvider.STATUS_URI, "install", "v4.0.3 " + now());
+                    startFlushScheduler();
+                    readConfig();
+                    startLocationUpdates();
+                    // 自动兼容手机导航(ke4)与车机互联(vd1)：
+                    // 两个接收器都预挂钩；只有都未注册时才按顺序激活状态机（ke4 优先，
+                    // vd1 在车机环境由高德自行注册/或被我们激活）。任一注册即停止强制，
+                    // 之后随高德环境自然切换，用户无需手动设置。
+                    if (!"1".equals(prop("debug.amap.noforce"))) {
+                        final Handler fh = new Handler(Looper.getMainLooper());
+                        final int[] cycles = {0};
+                        Runnable forceTask = new Runnable() {
+                            @Override
+                            public void run() {
+                                readConfig();
+                                boolean ke4, vd1, any;
+                                synchronized (hooked) {
+                                    ke4 = registered.contains("ke4$a");
+                                    vd1 = registered.contains("vd1$a");
+                                }
+                                any = ke4 || vd1;
+                                if (!any) {
+                                    // 交替激活：奇数轮 ke4、偶数轮 vd1，兼顾两种环境。
+                                    if ((cycles[0] & 1) == 0) forceKe4(); else forceVd1();
+                                    cycles[0]++;
+                                    fh.postDelayed(this, 4000);
+                                } else {
+                                    appendLog("receiver registered (ke4=" + ke4 + " vd1=" + vd1
+                                            + "), auto mode stop forcing");
+                                }
+                            }
+                        };
+                        fh.postDelayed(forceTask, 6000);
+                    }
+                    if ("1".equals(prop("debug.amap.inject"))) {
+                        synchronized (HookMain.class) {
+                            if (!injected) {
+                                injected = true;
+                                appendLog("inject synthetic red-light payload at startup");
+                                injectSequence("selfTest");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 捕获所有 registerEventReceiver 调用：ke4$a(普通) / vd1$a(车机互联) / carprojection 等
+        try {
+            Class<?> nm = XposedHelpers.findClassIfExists(NAVI_MANAGER, lp.classLoader);
+            if (nm != null) {
+                XposedBridge.hookAllMethods(nm, "registerEventReceiver", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        Object a0 = p.args != null && p.args.length > 0 ? p.args[0] : null;
+                        if (a0 == null) return;
+                        String rn = a0.getClass().getName();
+                        registered.add(rn);
+                        appendLog("REGISTER " + shortFrom(rn));
+                        hookReceiver(a0.getClass());
+                    }
+                });
+                log("hooked NaviManager.registerEventReceiver");
+            }
+        } catch (Throwable t) {
+            log("registerEventReceiver hook failed: " + t);
+        }
+
+        // 预置已知接收器：ke4(普通导航)、vd1(车机互联)、carprojection(车机投影)、miniapp
+        String[] known = new String[]{
+                "ke4$a", "vd1$a",
+                "com.amap.bundle.drive.carprojection.navipage.NaviCrossManager$a",
+                "com.autonavi.miniapp.plugin.map.route.MiniAppShowRouteManager$1"
+        };
+        for (String name : known) {
+            try {
+                Class<?> c = XposedHelpers.findClassIfExists(name, lp.classLoader);
+                if (c != null) hookReceiver(c);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // z96.a(3, JSONObject)：高德自身解析红绿灯的数据出口
+        try {
+            Class<?> sm = XposedHelpers.findClassIfExists("z96", lp.classLoader);
+            if (sm != null) {
+                XposedHelpers.findAndHookMethod(sm, "a", int.class, Object.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam p) {
+                                if (p.args == null || p.args.length < 2) return;
+                                if (!Integer.valueOf(3).equals(p.args[0])) return;
+                                Object payload = p.args[1];
+                                if (payload instanceof JSONObject) {
+                                    JSONObject jo = (JSONObject) payload;
+                                    appendLog("STATE what=3 " + sample(jo.toString(), 800));
+                                    if (isSelected(3, "z96")) parseLightJson(jo, "z96");
+                                }
+                            }
+                        });
+                log("hooked z96.a(3, Object)");
+            }
+        } catch (Throwable t) {
+            log("z96 hook failed: " + t);
+        }
+
+        log("hooks installed");
+    }
+
+    private static void hookReceiver(final Class<?> clazz) {
+        if (clazz == null) return;
+        final String name = clazz.getName();
+        synchronized (hooked) {
+            if (hooked.contains(name)) return;
+            hooked.add(name);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "onNaviEvent", String.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    if (p.args != null && p.args.length > 0) {
+                        onEvent((String) p.args[0], name);
+                    }
+                }
+            });
+            log("hooked receiver " + name);
+        } catch (Throwable t) {
+            log("hook receiver " + name + " failed: " + t);
+        }
+    }
+
+    /** 正常运行只处理勾选流；只有二级配置页打开时才采集全部流用于展示。 */
+    private static void onEvent(String json, String from) {
+        if (json == null || json.length() == 0) return;
+        try {
+            JSONObject root = new JSONObject(json);
+            int type = root.optInt("eventType", -1);
+            boolean selected = isSelected(type, from);
+            if (!selected && !scanAllStreams) return; // 非勾选流直接丢弃，降低处理时间
+
+            eventCount++;
+            report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount));
+
+            boolean light = isLightEvent(type, json);
+            recordStream(type, from, light, json);
+            appendLog("type=" + type + " len=" + json.length()
+                    + (light ? " <<LIGHT" : "")
+                    + (selected ? "" : " [仅配置页采集]")
+                    + " from=" + shortFrom(from));
+            if (light && selected) {
+                report(StatusProvider.STATUS_URI, "lightRaw",
+                        "type=" + type + " " + sample(json, 3000));
+                parseLightJson(root, from);
+            }
+        } catch (Throwable t) {
+            appendLog("PARSE ERROR " + t);
+        }
+    }
+
+    private static boolean isLightEvent(int type, String json) {
+        return type == 26034 || type == 26403 || type == 26035
+                || json.contains("statusInfos") || json.contains("lightStates")
+                || json.contains("\"lightStatus\"");
+    }
+
+    private static void recordStream(int type, String from, boolean light, String json) {
+        synchronized (streams) {
+            StreamStat st = streams.get(type);
+            if (st == null) {
+                st = new StreamStat();
+                st.type = type;
+                st.light = light;
+                streams.put(type, st);
+            }
+            st.count++;
+            st.lastMs = System.currentTimeMillis();
+            st.source = shortFrom(from);
+            // 红绿灯流保留更长原文，其它流保留摘要
+            st.sample = sample(json, light ? 1200 : 400);
+        }
+    }
+
+    /** 数据流是否被勾选。selectedStreams 为空 = 全部勾选（默认不破坏播报）。 */
+    private static boolean isSelected(int type, String from) {
+        synchronized (selectedStreams) {
+            if (selectedStreams.isEmpty()) return true;
+            if (selectedStreams.contains(String.valueOf(type))) return true;
+            if (selectedStreams.contains("all")) return true;
+            // "car"：勾选车机互联来源的全部流
+            if (selectedStreams.contains("car")
+                    && (from.contains("vd1") || from.contains("carprojection")
+                    || from.contains("CarProjection") || from.contains("NaviCross"))) return true;
+        }
+        return false;
+    }
+
+    /** 统一解析各种红绿灯数据形态。 */
+    private static void parseLightJson(JSONObject root, String from) {
+        if (root == null) return;
+        int type = root.optInt("eventType", -1);
+
+        // 形态一：26034 {"lightStatus":x,"countDownStatus":n}
+        if (type == 26034 || root.has("countDownStatus")) {
+            int lightStatus = root.optInt("lightStatus", -1);
+            int cd = root.optInt("countDownStatus", -1);
+            appendLog("LIGHT26034 lightStatus=" + lightStatus + " countDownStatus=" + cd);
+            // 手动模式下所有红绿灯流的显示与播报统一用校正后的秒数
+            int shown = applyManualOffset(cd);
+            setRemain(26034, shown); // 当前读到的倒计时秒数
+            boolean red = (lightStatus == 2 || lightStatus == 3 || lightStatus == 8);
+            // 真机验证：2/3/8=红；1=绿。其它值不改灯态，避免误着色。
+            if (red) setLightState("red");
+            else if (lightStatus == 1) setLightState("green");
+            if (red && shown > 0) {
+                synchronized (HookMain.class) {
+                    authorityRemain = cd; // 自动学习仍用原始权威值
+                    authorityMs = System.currentTimeMillis();
+                }
+                // 26034/26403 同时到达时只播一次，统一用固定 key 去重
+                handleCountdown("red", shown, from, 26034);
+            } else {
+                synchronized (HookMain.class) {
+                    authorityRemain = -1;
+                }
+                resetCountdown("red");
+            }
+            return;
+        }
+
+        // 形态二：26403 {"commonPoints":[{"lightStates":[...]}]}
+        if (type == 26403 || root.has("lightStates")) {
+            parseLightStates(root, from);
+            return;
+        }
+
+        // 形态三：26035 / 老结构 commonInfos[0].statusInfos[]
+        JSONObject info = null;
+        JSONArray infos = root.optJSONArray("commonInfos");
+        if (infos != null && infos.length() > 0) {
+            Object o = infos.opt(0);
+            if (o instanceof JSONObject) info = (JSONObject) o;
+            else if (o instanceof String) {
+                try { info = new JSONObject((String) o); } catch (Throwable ignored) { }
+            }
+        }
+        if (info == null && root.has("statusInfos")) info = root;
+        if (info != null) parseStatusInfos(info, from);
+    }
+
+    /** 26403：用相位时间戳计算当前红灯剩余秒数。 */
+    private static void parseLightStates(JSONObject root, String from) {
+        JSONArray points = root.optJSONArray("commonPoints");
+        if (points == null || points.length() == 0) return;
+        JSONObject p0 = points.optJSONObject(0);
+        if (p0 == null) return;
+        JSONArray states = p0.optJSONArray("lightStates");
+        if (states == null || states.length() == 0) return;
+        String linkId = p0.optString("linkID", "");
+        long nowMs = System.currentTimeMillis();
+        long nowSec = nowMs / 1000L;
+        appendLog("LIGHT26403 link=" + linkId + " states=" + states.length());
+        for (int i = 0; i < states.length(); i++) {
+            JSONObject s = states.optJSONObject(i);
+            if (s == null) continue;
+            long st = s.optLong("stime", 0);
+            long et = s.optLong("etime", 0);
+            int lt = s.optInt("type", -1);
+            if (st <= 0 || et <= st) continue;
+            if (nowSec >= st && nowSec < et) {
+                int rawRemain = (int) (et - nowSec);
+                int remain = rawRemain;
+                synchronized (HookMain.class) {
+                    // 26034 的 countDownStatus 与地图显示一致，用它学习本机时间偏差。
+                    // 手动模式不再自学习，避免覆盖用户设置。
+                    if (!manualOffsetMode && authorityRemain >= 0) {
+                        long elapsed = (nowMs - authorityMs) / 1000L;
+                        int adjustedAuthority = authorityRemain - (int) elapsed;
+                        int delta = adjustedAuthority - rawRemain;
+                        if (delta >= -10 && delta <= 10) clockOffsetSec = delta;
+                    }
+                    remain = rawRemain + clockOffsetSec;
+                    if (remain < 0) remain = 0;
+                }
+                appendLog("LIGHT26403 active phase type=" + lt
+                        + " raw=" + rawRemain + " offset=" + clockOffsetSec
+                        + (manualOffsetMode ? "(manual)" : "(auto)")
+                        + " remain=" + remain);
+                setRemain(26403, remain); // 校正后、与地图对齐的倒计时秒数
+                // type=1 红灯相位（真机验证），type=11 绿，type=30 黄。
+                if (lt == 1) setLightState("red");
+                else if (lt == 11) setLightState("green");
+                else if (lt == 30) setLightState("yellow");
+                if (lt == 1) {
+                    report(StatusProvider.STATUS_URI, "detail",
+                            "红灯相位剩 " + remain + " 秒（原始 " + rawRemain
+                                    + "，校正 " + clockOffsetSec + "）" + now());
+                    handleCountdown("red", remain, from, 26403);
+                } else {
+                    resetCountdown("red");
+                }
+                break;
+            }
+        }
+    }
+
+    /** 老结构 commonInfos[0].statusInfos[] */
+    private static void parseStatusInfos(JSONObject info, String from) {
+        JSONArray statuses = info.optJSONArray("statusInfos");
+        if (statuses == null || statuses.length() == 0) return;
+        String linkId = info.optString("linkId", "");
+        for (int i = 0; i < statuses.length(); i++) {
+            JSONObject s = statuses.optJSONObject(i);
+            if (s == null) continue;
+            int showType = s.optInt("showType", -1);
+            if (showType != -1 && showType != 2) continue;
+            int status = s.optInt("status", 0);
+            if (status != 2 && status != 3 && status != 8) {
+                if (status == 1) setLightState("green");
+                resetCountdown("red");
+                continue;
+            }
+            setLightState("red");
+            int remain = s.optInt("remainTime", -1);
+            if (remain < 0) continue;
+            remain = applyManualOffset(remain);
+            setRemain(26035, remain); // 当前读到的倒计时秒数
+            handleCountdown("red", remain, from, 26035);
+            break;
+        }
+    }
+
+    /** 红灯剩余 5 秒时触发一次语音；预留“倒计时”三字和播放延时，不再逐秒播放。 */
+    private static void handleCountdown(String key, int remain, String from, int type) {
+        if (remain <= 0) return;
+        if (remain > TRIGGER_REMAIN) {
+            synchronized (HookMain.class) {
+                if (currentKey.equals(key)) lastAnnouncedRemain = -1;
+            }
+            return;
+        }
+        if (!gpsAllowsSpeak()) {
+            appendLog("GPS speed gate blocked speak, speedKmh=" + String.format(Locale.getDefault(),
+                    "%.1f", Math.max(0f, lastSpeedMps) * 3.6f));
+            return;
+        }
+        synchronized (HookMain.class) {
+            if (!currentKey.equals(key)) {
+                currentKey = key;
+                lastAnnouncedRemain = -1;
+            }
+            if (remain != TRIGGER_REMAIN || lastAnnouncedRemain == TRIGGER_REMAIN) return;
+            lastAnnouncedRemain = TRIGGER_REMAIN;
+            activeStreamType = type; // 首页只显示实际触发播报的那条流
+        }
+        String d = "红灯剩余 " + TRIGGER_REMAIN + " 秒，播放一次提醒，来源 "
+                + shortFrom(from) + "，" + now();
+        log(d);
+        report(StatusProvider.STATUS_URI, "detail", d);
+        speak();
+    }
+
+    /** 灯态离开红灯时清除该路口的播报标记。 */
+    private static void resetCountdown(String key) {
+        synchronized (HookMain.class) {
+            if (currentKey.equals(key)) lastAnnouncedRemain = -1;
+        }
+    }
+
+    /** 普通手机导航状态机 what=1 -> ke4$a 注册。 */
+    private static void forceKe4() {
+        forceState(1, false, "ke4");
+    }
+
+    /** 车机互联状态机 what=6 -> vd1$a 注册（CarWith/车机环境使用）。 */
+    private static void forceVd1() {
+        forceState(6, true, "vd1");
+    }
+
+    private static void forceState(int what, boolean newService, String label) {
+        try {
+            ClassLoader cl = ctx.getClassLoader();
+            Class<?> holder = XposedHelpers.findClass("tr6$a", cl);
+            Object tr6 = XposedHelpers.getStaticObjectField(holder, "a");
+            Bundle b = new Bundle();
+            b.putInt("activityId", 0);
+            b.putInt("sceneCode", 0);
+            b.putBoolean("isNewService", newService);
+            XposedHelpers.callMethod(tr6, "a", what, b);
+            if (!forced) {
+                forced = true;
+                appendLog("force " + label + " what=" + what);
+                log("forced " + label + " state machine what=" + what);
+            }
+        } catch (Throwable t) {
+            appendLog("force " + label + " failed: " + t);
+        }
+    }
+
+    /** GPS 低速门槛：勾选后必须有 10 秒内有效速度且 <3km/h 才播报。 */
+    private static boolean gpsAllowsSpeak() {
+        if (!gpsSpeedGate) return true;
+        long age = System.currentTimeMillis() - lastSpeedMs;
+        if (lastSpeedMps < 0f || age < 0 || age > 10000L) return false;
+        return lastSpeedMps < GPS_MAX_SPEED_MPS;
+    }
+
+    /** 用高德进程已有的定位权限读取 GPS 速度；无权限或定位关闭时保持未知。 */
+    private static void startLocationUpdates() {
+        if (locationManager != null || ctx == null) return;
+        try {
+            locationManager = (LocationManager) ctx.getSystemService(Context.LOCATION_SERVICE);
+            if (locationManager == null) return;
+            Location last = null;
+            try { last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER); }
+            catch (Throwable ignored) { }
+            if (last == null) {
+                try { last = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER); }
+                catch (Throwable ignored) { }
+            }
+            if (last != null) {
+                lastSpeedMps = last.getSpeed();
+                lastSpeedMs = System.currentTimeMillis();
+            }
+            LocationListener listener = new LocationListener() {
+                @Override public void onLocationChanged(Location location) {
+                    if (location != null) {
+                        lastSpeedMps = location.hasSpeed() ? location.getSpeed() : 0f;
+                        lastSpeedMs = System.currentTimeMillis();
+                    }
+                }
+                @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
+                @Override public void onProviderEnabled(String provider) { }
+                @Override public void onProviderDisabled(String provider) { }
+            };
+            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER,
+                        1000L, 0f, listener);
+            } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER,
+                        1000L, 0f, listener);
+            }
+            appendLog("GPS speed listener started");
+        } catch (Throwable t) {
+            appendLog("GPS speed listener failed: " + t);
+        }
+    }
+
+    /** 纯 MEDIA 通道播放一次选定语音，跟随外放/耳机/蓝牙/CarWith，不强制外放。 */
+    private static void speak() {
+        if (!speakEnabled || ctx == null) return;
+        String asset;
+        if (VOICE_DING.equals(voiceMode)) asset = "voice_ding.mp3";
+        else if (VOICE_GREENSOON.equals(voiceMode)) asset = "voice_greensoon.mp3";
+        else asset = "voice_countdown.mp3";
+        try {
+            File f = new File(ctx.getCacheDir(), "amaplightvoice_" + asset);
+            if (!f.exists() || f.length() == 0) {
+                InputStream in = openAsset(asset);
+                if (in == null) {
+                    log("asset not found: " + asset);
+                    return;
+                }
+                OutputStream out = new FileOutputStream(f);
+                byte[] buf = new byte[8192];
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                out.close();
+                in.close();
+            }
+            MediaPlayer mp = new MediaPlayer();
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            mp.setAudioAttributes(attrs);
+            mp.setDataSource(f.getAbsolutePath());
+            mp.setOnCompletionListener(player -> {
+                try { player.release(); } catch (Throwable ignored) { }
+            });
+            mp.setOnErrorListener((player, what, extra) -> {
+                try { player.release(); } catch (Throwable ignored) { }
+                return true;
+            });
+            mp.prepare();
+            mp.start();
+            speakCount++;
+            report(StatusProvider.STATUS_URI, "speak", String.valueOf(speakCount));
+            log("played " + asset + " (voiceMode=" + voiceMode + ") on MEDIA only");
+        } catch (Throwable t) {
+            log("play " + asset + " failed: " + t);
+        }
+    }
+
+    private static InputStream openAsset(String asset) {
+        InputStream in = HookMain.class.getClassLoader().getResourceAsStream("assets/" + asset);
+        if (in != null) return in;
+        try {
+            Context mod = ctx.createPackageContext("com.example.amaplightvoice",
+                    Context.CONTEXT_IGNORE_SECURITY);
+            return mod.getAssets().open(asset);
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static void startFlushScheduler() {
+        if (flushScheduler != null) return;
+        flushScheduler = Executors.newSingleThreadScheduledExecutor();
+        flushScheduler.scheduleAtFixedRate(() -> {
+            // 1) 读配置（UI 侧修改）
+            readConfig();
+            // 2) 事件流文本
+            String text;
+            synchronized (eventLog) {
+                StringBuilder sb = new StringBuilder();
+                for (String s : eventLog) sb.append(s).append('\n');
+                text = sb.toString();
+            }
+            if (text.length() > 24000) text = text.substring(text.length() - 24000);
+            report(StatusProvider.STATUS_URI, "events", text);
+            report(StatusProvider.STATUS_URI, "tick", now());
+            // 3) 数据流目录（所有捕获到的 eventType）
+            report(StatusProvider.STREAMS_URI, "catalog", buildCatalog());
+            report(StatusProvider.STREAMS_URI, "tick", now());
+        }, 0, 1, TimeUnit.SECONDS);
+    }
+
+    /** 序列化所有数据流为 JSON 数组，供 UI 数据流管理页展示。 */
+    private static String buildCatalog() {
+        JSONArray arr = new JSONArray();
+        try {
+            synchronized (streams) {
+                for (StreamStat st : streams.values()) {
+                    JSONObject o = new JSONObject();
+                    o.put("type", st.type);
+                    o.put("name", streamName(st.type));
+                    o.put("source", st.source);
+                    o.put("light", st.light);
+                    o.put("remain", st.currentRemain); // 当前读到的倒计时秒数，-1=无
+                    o.put("monitored", isSelected(st.type, st.source));
+                    o.put("sample", st.sample);
+                    o.put("ageSec", st.lastMs > 0
+                            ? (System.currentTimeMillis() - st.lastMs) / 1000L : -1);
+                    arr.put(o);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 附加状态行：车机互联状态 / 接收器注册状态 / 配置
+        JSONObject sys = new JSONObject();
+        try {
+            sys.put("type", -1);
+            sys.put("name", "系统状态");
+            synchronized (registered) {
+                sys.put("receivers", String.join(",", registered));
+            }
+            synchronized (registered) {
+                sys.put("carMode", registered.contains("vd1$a")); // 实际检测到车机互联
+            }
+            sys.put("mode", detectedMode());
+            sys.put("activeType", activeStreamType);
+            sys.put("clockOffsetSec", clockOffsetSec);
+            sys.put("offsetMode", manualOffsetMode ? "manual" : "auto");
+            sys.put("lightState", currentLightState);
+            sys.put("gpsSpeedGate", gpsSpeedGate);
+            sys.put("gpsSpeedKmh", lastSpeedMps < 0f ? -1f : lastSpeedMps * 3.6f);
+            sys.put("scanAllStreams", scanAllStreams);
+            sys.put("speakEnabled", speakEnabled);
+            sys.put("voiceMode", voiceMode);
+            sys.put("selected", String.join(",", selectedStreams));
+        } catch (Throwable ignored) {
+        }
+        arr.put(sys);
+        return arr.toString();
+    }
+
+    /** 手动校正模式：所有红绿灯流的显示与播报共用同一偏移。 */
+    private static int applyManualOffset(int raw) {
+        synchronized (HookMain.class) {
+            if (manualOffsetMode && raw >= 0) return Math.max(0, raw + clockOffsetSec);
+        }
+        return raw;
+    }
+
+    /** 记录当前灯态，首页数字按灯态着色；相同状态不重复写。 */
+    private static void setLightState(String state) {
+        synchronized (HookMain.class) {
+            if (!currentLightState.equals(state)) currentLightState = state;
+        }
+    }
+
+    /** 记录某个红绿灯流当前读到的倒计时秒数。 */
+    private static void setRemain(int type, int remain) {
+        synchronized (streams) {
+            StreamStat st = streams.get(type);
+            if (st == null) {
+                st = new StreamStat();
+                st.type = type;
+                st.light = true;
+                st.source = "auto";
+                streams.put(type, st);
+            }
+            st.currentRemain = remain;
+            st.lastMs = System.currentTimeMillis();
+        }
+    }
+
+    /** 当前实际工作模式（自动识别）。 */
+    private static String detectedMode() {
+        synchronized (registered) {
+            if (registered.contains("vd1$a")) return "车机互联 (CarWith/vd1)";
+            if (registered.contains("ke4$a")) return "手机导航 (ke4)";
+        }
+        return "自动检测中";
+    }
+
+    private static String streamName(int type) {
+        switch (type) {
+            case 26034: return "红绿灯状态/倒计时";
+            case 26403: return "红绿灯相位表";
+            case 26035: return "红绿灯(旧结构)";
+            case 9020:  return "导航事件 9020";
+            default:    return "事件 " + type;
+        }
+    }
+
+    /** 从 /config 读取用户勾选、播报开关、语音类型。 */
+    private static void readConfig() {
+        if (ctx == null) return;
+        try (Cursor c = ctx.getContentResolver().query(StatusProvider.CONFIG_URI,
+                null, null, null, null)) {
+            if (c == null || !c.moveToFirst()) return;
+            String sel = col(c, "selected");
+            String sp = col(c, "speakEnabled");
+            String vm = col(c, "voiceMode");
+            String om = col(c, "clockOffsetMode");
+            String ov = col(c, "clockOffsetSec");
+            String ag = col(c, "gpsSpeedGate");
+            String as = col(c, "allStreams");
+            // 读数校正：manual=用 UI 秒数（播报与监控共用），auto=原有自学习
+            boolean manual = "manual".equals(om);
+            int manualVal = DEFAULT_CLOCK_OFFSET_SEC;
+            try {
+                if (ov != null && ov.trim().length() > 0) {
+                    manualVal = Integer.parseInt(ov.trim());
+                }
+            } catch (Throwable ignored) {
+            }
+            if (manualVal < -30 || manualVal > 30) manualVal = 0;
+            synchronized (HookMain.class) {
+                if (manual) {
+                    manualOffsetSec = manualVal;
+                    clockOffsetSec = manualVal;
+                } else if (manualOffsetMode) {
+                    // 切回自动：恢复默认基准，让 26034 重新学习
+                    clockOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
+                    authorityRemain = -1;
+                }
+                manualOffsetMode = manual;
+            }
+            synchronized (selectedStreams) {
+                selectedStreams.clear();
+                if (sel == null || sel.length() == 0) {
+                    // 默认只监控红绿灯流，不在主页列出全部事件
+                    selectedStreams.add("26034");
+                    selectedStreams.add("26403");
+                    selectedStreams.add("26035");
+                } else if ("all".equals(sel)) {
+                    selectedStreams.add("all");
+                } else {
+                    for (String p : sel.split(",")) {
+                        String t = p.trim();
+                        if (t.length() > 0) selectedStreams.add(t);
+                    }
+                }
+            }
+            if (VOICE_DING.equals(vm)) voiceMode = VOICE_DING;
+            else if (VOICE_GREENSOON.equals(vm)) voiceMode = VOICE_GREENSOON;
+            else voiceMode = VOICE_COUNTDOWN;
+            speakEnabled = !"0".equals(sp); // 空/1 = 启用
+            gpsSpeedGate = "1".equals(ag);
+
+            boolean newScanAll = "1".equals(as);
+            if (scanAllStreams && !newScanAll) {
+                // 退出配置页：清掉配置页才采集的流，正常模式不再保留/处理它们。
+                synchronized (streams) {
+                    Iterator<Map.Entry<Integer, StreamStat>> it = streams.entrySet().iterator();
+                    while (it.hasNext()) {
+                        Map.Entry<Integer, StreamStat> e = it.next();
+                        if (!isSelected(e.getKey(), e.getValue().source)) it.remove();
+                    }
+                }
+            }
+            scanAllStreams = newScanAll;
+
+            if (!configLoaded) {
+                configLoaded = true;
+                appendLog("config loaded: speak=" + speakEnabled
+                        + " voice=" + voiceMode + " selected=" + sel
+                        + " gpsGate=" + gpsSpeedGate
+                        + " offset=" + (manual ? "manual " : "auto ") + clockOffsetSec);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String col(Cursor c, String name) {
+        int i = c.getColumnIndex(name);
+        if (i < 0) return "";
+        String v = c.getString(i);
+        return v == null ? "" : v;
+    }
+
+    private static void appendLog(String line) {
+        synchronized (eventLog) {
+            eventLog.addLast(nowMs() + " " + line);
+            while (eventLog.size() > 120) eventLog.removeFirst();
+        }
+    }
+
+    private static void injectSequence(final String from) {
+        try {
+            final Handler h = new Handler(Looper.getMainLooper());
+            h.postDelayed(() -> {
+                try {
+                    JSONObject fake = new JSONObject(
+                            "{\"eventType\":26034,\"lightStatus\":3,\"countDownStatus\":5}");
+                    eventCount++;
+                    report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount));
+                    parseLightJson(fake, from);
+                } catch (Throwable ignored) {
+                }
+            }, 800L);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String prop(String name) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            return (String) XposedHelpers.callStaticMethod(sp, "get", name, "0");
+        } catch (Throwable ignored) {
+            return "0";
+        }
+    }
+
+    private static String sample(String s, int max) {
+        if (s == null) return "";
+        return s.length() <= max ? s : s.substring(0, max) + "...";
+    }
+
+    private static String shortFrom(String f) {
+        if (f == null) return "?";
+        int i = f.lastIndexOf('.');
+        return i >= 0 ? f.substring(i + 1) : f;
+    }
+
+    private static void report(android.net.Uri uri, String key, String value) {
+        if (ctx == null) return;
+        try {
+            ContentValues values = new ContentValues();
+            values.put(key, value);
+            ctx.getContentResolver().insert(uri, values);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String now() {
+        return new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
+    }
+
+    private static String nowMs() {
+        return new SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(new Date());
+    }
+
+    private static void log(String msg) {
+        String line = TAG + ": " + msg;
+        Log.d(TAG, msg);
+        try {
+            XposedBridge.log(line);
+        } catch (Throwable ignored) {
+        }
+    }
+}
