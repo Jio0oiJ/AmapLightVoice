@@ -134,7 +134,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.2 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.3 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();

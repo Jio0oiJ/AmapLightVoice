@@ -81,7 +81,7 @@ public final class MainActivity extends Activity {
         root.addView(header, lp());
         TextView appName = text("高德红绿灯语音提醒", 20, Color.WHITE, true);
         header.addView(appName, lp());
-        TextView appSub = text("v4.1.2 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
+        TextView appSub = text("v4.1.3 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
                 0xFFE0F2FE, false);
         appSub.setPadding(0, dp(4), 0, 0);
         header.addView(appSub, lp());
@@ -199,10 +199,15 @@ public final class MainActivity extends Activity {
         }
 
         String voiceMode = "countdown";
+        boolean cfgGpsGate = false;
+        int cfgGpsLimit = 3;
         try (Cursor c = getContentResolver().query(StatusProvider.CONFIG_URI,
                 null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 voiceMode = val(c, "voiceMode", "countdown");
+                cfgGpsGate = "1".equals(val(c, "gpsSpeedGate", "0"));
+                try { cfgGpsLimit = Integer.parseInt(val(c, "gpsSpeedLimitKmh", "3")); }
+                catch (Throwable ignored) { }
             }
         } catch (Throwable ignored) {
         }
@@ -257,7 +262,16 @@ public final class MainActivity extends Activity {
         int media = am == null ? -1 : am.getStreamVolume(AudioManager.STREAM_MUSIC);
         int mediaMax = am == null ? -1 : am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
 
-        vModule.setText("模块：" + install);
+        // hook 上报的版本落后于当前 APK 时，提示需强制停止高德重启（新代码才会被加载）
+        String appVer = "v?";
+        try {
+            appVer = "v" + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) { }
+        String moduleText = install;
+        if (install != null && !install.contains(appVer)) {
+            moduleText = install + " ⚠需重启高德";
+        }
+        vModule.setText("模块：" + moduleText);
         vRefresh.setText("刷新：" + tick);
         vMode.setText("模式：" + mode);
         vOffset.setText("读数校正：" + clockOffset + " 秒（"
@@ -265,10 +279,11 @@ public final class MainActivity extends Activity {
         vVoice.setText("语音：" + voiceLabel);
         vSpeak.setText("已播报：" + speak + " 次");
         vMedia.setText("媒体音量：" + media + "/" + mediaMax + "（媒体通道）");
-        if (sys != null && sys.optBoolean("gpsSpeedGate", false)) {
-            int lim = sys.optInt("gpsSpeedLimitKmh", 3);
-            double kmh = sys.optDouble("gpsSpeedKmh", -1d);
-            boolean hasSpeed = sys.optBoolean("gpsHasSpeed", false);
+        // 限速开关/阈值读本地配置，实时反映 UI 修改，不依赖 hook 进程是否已重启加载新代码
+        if (cfgGpsGate) {
+            int lim = cfgGpsLimit;
+            double kmh = sys == null ? -1d : sys.optDouble("gpsSpeedKmh", -1d);
+            boolean hasSpeed = sys != null && sys.optBoolean("gpsHasSpeed", false);
             vGps.setVisibility(View.VISIBLE);
             vGps.setText("GPS 限速：<" + lim + " km/h（当前 "
                     + (!hasSpeed || kmh < 0 ? "无有效速度定位"
