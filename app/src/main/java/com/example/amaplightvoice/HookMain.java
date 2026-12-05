@@ -53,7 +53,10 @@ public final class HookMain implements IXposedHookLoadPackage {
 
     // 播报状态：红灯剩余 5 秒时只播放一次选定语音（预留“倒计时”三字与播放延时）
     private static final int TRIGGER_REMAIN = 5;
-    private static String currentKey = "";
+    // 播报权威流：26034(地图权威读数) 优先，10 秒无数据才允许其它流接管。
+    // 多流共用同一去重 key 会因秒数偏差互相 reset 导致同一路口重复播报。
+    private static int speakType = -1;
+    private static long speakTypeMs = 0;
     private static int lastAnnouncedRemain = -1;
     private static int lastGpsBlockRemain = -1;
     private static final String VOICE_COUNTDOWN = "countdown";
@@ -75,8 +78,10 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static int manualOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
     // 当前灯态：red / green / yellow / ""，供首页数字着色
     private static String currentLightState = "";
-    private static int eventCount;
-    private static int speakCount;
+    private static java.util.concurrent.atomic.AtomicInteger eventCount =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static java.util.concurrent.atomic.AtomicInteger speakCount =
+            new java.util.concurrent.atomic.AtomicInteger();
     private static boolean injected;
     private static boolean forced;
     private static ScheduledExecutorService flushScheduler;
@@ -123,7 +128,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.0.8 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.0.9 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -180,7 +185,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                         Object a0 = p.args != null && p.args.length > 0 ? p.args[0] : null;
                         if (a0 == null) return;
                         String rn = a0.getClass().getName();
-                        registered.add(rn);
+                        synchronized (registered) { registered.add(rn); }
                         appendLog("REGISTER " + shortFrom(rn));
                         hookReceiver(a0.getClass());
                     }
@@ -263,7 +268,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             boolean selected = isSelected(type, from);
             if (!selected && !scanAllStreams) return; // 非勾选流直接丢弃，降低处理时间
 
-            eventCount++; // 每帧写 SharedPreferences 太频繁，统一由定时刷新上报
+            eventCount.incrementAndGet(); // 每帧写 SharedPreferences 太频繁，统一由定时刷新上报
 
             boolean light = isLightEvent(type, json);
             recordStream(type, from, light, json);
@@ -341,12 +346,12 @@ public final class HookMain implements IXposedHookLoadPackage {
                     authorityMs = System.currentTimeMillis();
                 }
                 // 26034/26403 同时到达时只播一次，统一用固定 key 去重
-                handleCountdown("red", shown, from, 26034);
+                handleCountdown(26034, shown, from);
             } else {
                 synchronized (HookMain.class) {
                     authorityRemain = -1;
                 }
-                resetCountdown("red");
+                resetCountdown(26034);
             }
             return;
         }
@@ -418,9 +423,9 @@ public final class HookMain implements IXposedHookLoadPackage {
                     report(StatusProvider.STATUS_URI, "detail",
                             "红灯相位剩 " + remain + " 秒（原始 " + rawRemain
                                     + "，校正 " + clockOffsetSec + "）" + now());
-                    handleCountdown("red", remain, from, 26403);
+                    handleCountdown(26403, remain, from);
                 } else {
-                    resetCountdown("red");
+                    resetCountdown(26403);
                 }
                 break;
             }
@@ -440,7 +445,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             int status = s.optInt("status", 0);
             if (status != 2 && status != 3 && status != 8) {
                 if (status == 1) setLightState("green");
-                resetCountdown("red");
+                resetCountdown(26035);
                 continue;
             }
             setLightState("red");
@@ -448,23 +453,33 @@ public final class HookMain implements IXposedHookLoadPackage {
             if (remain < 0) continue;
             remain = applyManualOffset(remain);
             setRemain(26035, remain); // 当前读到的倒计时秒数
-            handleCountdown("red", remain, from, 26035);
+            handleCountdown(26035, remain, from);
             break;
         }
     }
 
-    /** 红灯剩余 5 秒时触发一次语音；预留“倒计时”三字和播放延时，不再逐秒播放。 */
-    private static void handleCountdown(String key, int remain, String from, int type) {
+    /** 红灯剩余 5 秒时触发一次语音；权威流去重，避免多流交替重复播报。 */
+    private static void handleCountdown(int type, int remain, String from) {
         if (remain <= 0) return;
-        if (remain > TRIGGER_REMAIN) {
-            resetCountdown(key);
-            return;
-        }
         // 先做去重，只有“本轮确实要播报”时才检查 GPS，避免每帧刷日志
         synchronized (HookMain.class) {
-            if (!currentKey.equals(key)) {
-                currentKey = key;
+            long now = System.currentTimeMillis();
+            // 26034 是权威读数，一出现立即接管；权威流 10 秒无数据则任何流可接管
+            boolean stale = now - speakTypeMs > 10000L;
+            boolean takeOver = speakType == -1
+                    || (type == 26034 && speakType != 26034)
+                    || (type != speakType && stale);
+            if (takeOver) {
+                speakType = type;
                 lastAnnouncedRemain = -1;
+                lastGpsBlockRemain = -1;
+            }
+            if (type != speakType) return;  // 非权威流不参与播报，也不 reset 标记
+            speakTypeMs = now;
+            if (remain > TRIGGER_REMAIN) {
+                lastAnnouncedRemain = -1;
+                lastGpsBlockRemain = -1;
+                return;
             }
             if (remain != TRIGGER_REMAIN || lastAnnouncedRemain == TRIGGER_REMAIN) return;
             if (!gpsAllowsSpeak()) {
@@ -481,16 +496,16 @@ public final class HookMain implements IXposedHookLoadPackage {
             activeStreamType = type; // 首页只显示实际触发播报的那条流
         }
         String d = "红灯剩余 " + TRIGGER_REMAIN + " 秒，播放一次提醒，来源 "
-                + shortFrom(from) + "，" + now();
+                + shortFrom(from) + "，type=" + type + "，" + now();
         log(d);
         report(StatusProvider.STATUS_URI, "detail", d);
         speak();
     }
 
-    /** 灯态离开红灯时清除该路口的播报标记。 */
-    private static void resetCountdown(String key) {
+    /** 灯态离开红灯时清除播报标记（仅权威流生效）。 */
+    private static void resetCountdown(int type) {
         synchronized (HookMain.class) {
-            if (currentKey.equals(key)) lastAnnouncedRemain = -1;
+            if (speakType == -1 || speakType == type) lastAnnouncedRemain = -1;
         }
     }
 
@@ -653,8 +668,8 @@ public final class HookMain implements IXposedHookLoadPackage {
             // 必须先设 listener 再 prepareAsync，否则本地文件准备过快会错过回调
             mp.setOnPreparedListener(MediaPlayer::start);
             mp.prepareAsync(); // 异步准备，不阻塞事件回调线程（可能是主线程）
-            speakCount++;
-            report(StatusProvider.STATUS_URI, "speak", String.valueOf(speakCount));
+            int sc = speakCount.incrementAndGet();
+            report(StatusProvider.STATUS_URI, "speak", String.valueOf(sc));
             log("played " + asset + " (voiceMode=" + voiceMode + ") on MEDIA only");
         } catch (Throwable t) {
             log("play " + asset + " failed: " + t);
@@ -688,7 +703,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             }
             if (text.length() > 24000) text = text.substring(text.length() - 24000);
             report(StatusProvider.STATUS_URI, "events", text);
-            report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount));
+            report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount.get()));
             report(StatusProvider.STATUS_URI, "tick", now());
             // 3) 数据流目录（所有捕获到的 eventType）
             report(StatusProvider.STREAMS_URI, "catalog", buildCatalog());
@@ -702,7 +717,17 @@ public final class HookMain implements IXposedHookLoadPackage {
         // 先在 streams 锁内做快照，再在锁外序列化，避免持锁时嵌套调用 isSelected 造成锁顺序死锁
         java.util.List<StreamStat> snapshot = new java.util.ArrayList<>();
         synchronized (streams) {
-            snapshot.addAll(streams.values());
+            for (StreamStat st : streams.values()) {
+                StreamStat copy = new StreamStat();
+                copy.type = st.type;
+                copy.source = st.source;
+                copy.light = st.light;
+                copy.count = st.count;
+                copy.currentRemain = st.currentRemain;
+                copy.sample = st.sample;
+                copy.lastMs = st.lastMs;
+                snapshot.add(copy);
+            }
         }
         long nowMs = System.currentTimeMillis();
         for (StreamStat st : snapshot) {
@@ -863,6 +888,16 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (lim >= 1 && lim <= 60) gpsSpeedLimitKmh = lim;
             } catch (Throwable ignored) { }
 
+            // 权威流被取消勾选时立即 relinquish，避免等 10 秒超时才换流
+            if (speakType > 0 && !selectedStreams.isEmpty()
+                    && !selectedStreams.contains("all")
+                    && !selectedStreams.contains(String.valueOf(speakType))) {
+                synchronized (HookMain.class) {
+                    speakType = -1;
+                    lastAnnouncedRemain = -1;
+                }
+            }
+
             boolean newScanAll = "1".equals(as);
             if (scanAllStreams && !newScanAll) {
                 // 退出配置页：清掉配置页才采集的流，正常模式不再保留/处理它们。
@@ -908,7 +943,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 try {
                     JSONObject fake = new JSONObject(
                             "{\"eventType\":26034,\"lightStatus\":3,\"countDownStatus\":5}");
-                    eventCount++;
+                    eventCount.incrementAndGet();
                     parseLightJson(fake, from);
                 } catch (Throwable ignored) {
                 }
