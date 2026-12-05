@@ -81,7 +81,7 @@ public final class MainActivity extends Activity {
         root.addView(header, lp());
         TextView appName = text("高德红绿灯语音提醒", 20, Color.WHITE, true);
         header.addView(appName, lp());
-        TextView appSub = text("v4.0.9 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
+        TextView appSub = text("v4.1.0 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
                 0xFFE0F2FE, false);
         appSub.setPadding(0, dp(4), 0, 0);
         header.addView(appSub, lp());

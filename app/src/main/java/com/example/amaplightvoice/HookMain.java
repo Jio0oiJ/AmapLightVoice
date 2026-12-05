@@ -59,25 +59,29 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static long speakTypeMs = 0;
     private static int lastAnnouncedRemain = -1;
     private static int lastGpsBlockRemain = -1;
+    // 最小播报间隔：权威流切换（26034 停发→26403 接管）时同一路口会再次到达 5 秒，
+    // 没有静默期就会重复播报。10 秒内不重复，覆盖红灯相位切换的正常间隔。
+    private static long lastSpeakMs = 0;
+    private static final long MIN_SPEAK_INTERVAL_MS = 10000L;
     private static final String VOICE_COUNTDOWN = "countdown";
     private static final String VOICE_GREENSOON = "greensoon";
     private static final String VOICE_DING = "ding";
     // 缓存版本：asset 内容变更时必须递增，否则高德 cache 里旧的男声音频会被命中
     private static final String VOICE_CACHE_VER = "v4";
     private static volatile String voiceMode = VOICE_COUNTDOWN;
-    private static int activeStreamType = -1;   // 当前用于播报判断的红绿灯流
+    private static volatile int activeStreamType = -1;   // 当前用于播报判断的红绿灯流
     // 高德 26034.countDownStatus 是地图显示用的权威秒数；26403 的 stime/etime
     // 用本机时间相减实测比地图大 2~3 秒。默认先减 2 秒与地图对齐；若 26034
     // 同时出现，再用两者差值微调（仍限制在 ±10 秒内）。
     private static final int DEFAULT_CLOCK_OFFSET_SEC = -2;
     private static int authorityRemain = -1;
     private static long authorityMs = 0;
-    private static int clockOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
+    private static volatile int clockOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
     // 手动校正：manual 模式下 26034 不再自学习，直接用 UI 设置的秒数
     private static boolean manualOffsetMode = false;
     private static int manualOffsetSec = DEFAULT_CLOCK_OFFSET_SEC;
     // 当前灯态：red / green / yellow / ""，供首页数字着色
-    private static String currentLightState = "";
+    private static volatile String currentLightState = "";
     private static java.util.concurrent.atomic.AtomicInteger eventCount =
             new java.util.concurrent.atomic.AtomicInteger();
     private static java.util.concurrent.atomic.AtomicInteger speakCount =
@@ -115,7 +119,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static volatile long lastSpeedRecvMs = 0L;  // 收到定位的墙上时间
     private static volatile boolean hasGpsSpeed = false; // 定位是否真的带速度
     private static volatile boolean scanAllStreams = false; // 仅二级配置页打开时为 true
-    private static boolean configLoaded = false;
+    private static volatile boolean configLoaded = false;
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lp) throws Throwable {
@@ -128,7 +132,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.0.9 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.0 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -401,8 +405,12 @@ public final class HookMain implements IXposedHookLoadPackage {
                 synchronized (HookMain.class) {
                     // 26034 的 countDownStatus 与地图显示一致，用它学习本机时间偏差。
                     // 手动模式不再自学习，避免覆盖用户设置。
-                    if (!manualOffsetMode && authorityRemain >= 0) {
-                        long elapsed = (nowMs - authorityMs) / 1000L;
+                    long authAge = nowMs - authorityMs;
+                    // 权威值超过 5 秒未刷新就停止学习，避免 26034 停发后用陈旧读数
+                    // 算出错误偏差，把 26403 倒计时带偏。
+                    if (!manualOffsetMode && authorityRemain >= 0
+                            && authAge >= 0 && authAge <= 5000L) {
+                        long elapsed = authAge / 1000L;
                         int adjustedAuthority = authorityRemain - (int) elapsed;
                         int delta = adjustedAuthority - rawRemain;
                         if (delta >= -10 && delta <= 10) clockOffsetSec = delta;
@@ -461,6 +469,9 @@ public final class HookMain implements IXposedHookLoadPackage {
     /** 红灯剩余 5 秒时触发一次语音；权威流去重，避免多流交替重复播报。 */
     private static void handleCountdown(int type, int remain, String from) {
         if (remain <= 0) return;
+        // 播报关闭时不得更新播报状态：否则关闭期间经过红灯会把 lastAnnouncedRemain 置 5，
+        // 用户重新开启后同一路口（已降到 4/3/2）永远不会补播。
+        if (!speakEnabled) return;
         // 先做去重，只有“本轮确实要播报”时才检查 GPS，避免每帧刷日志
         synchronized (HookMain.class) {
             long now = System.currentTimeMillis();
@@ -482,6 +493,8 @@ public final class HookMain implements IXposedHookLoadPackage {
                 return;
             }
             if (remain != TRIGGER_REMAIN || lastAnnouncedRemain == TRIGGER_REMAIN) return;
+            // 权威流切换后同一路口可能再次到达 5 秒，最小间隔内不重复播报
+            if (now - lastSpeakMs < MIN_SPEAK_INTERVAL_MS) return;
             if (!gpsAllowsSpeak()) {
                 if (lastGpsBlockRemain != remain) {
                     lastGpsBlockRemain = remain;
@@ -492,6 +505,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 return;
             }
             lastAnnouncedRemain = TRIGGER_REMAIN;
+            lastSpeakMs = now;
             lastGpsBlockRemain = -1;
             activeStreamType = type; // 首页只显示实际触发播报的那条流
         }
@@ -763,12 +777,17 @@ public final class HookMain implements IXposedHookLoadPackage {
             sys.put("lightState", currentLightState);
             sys.put("gpsSpeedGate", gpsSpeedGate);
             sys.put("gpsSpeedLimitKmh", gpsSpeedLimitKmh);
-            sys.put("gpsHasSpeed", hasGpsSpeed);
-            sys.put("gpsSpeedKmh", hasGpsSpeed ? Math.max(0f, lastSpeedMps) * 3.6f : -1f);
+            // 显示与播报判定用同一新鲜度标准：过期定位按“无有效速度”显示，
+            // 避免首页显示低速却不播报的困惑。
+            boolean gpsFresh = hasGpsSpeed && (nowMs - lastSpeedRecvMs) <= 5000L;
+            sys.put("gpsHasSpeed", gpsFresh);
+            sys.put("gpsSpeedKmh", gpsFresh ? Math.max(0f, lastSpeedMps) * 3.6f : -1f);
             sys.put("scanAllStreams", scanAllStreams);
             sys.put("speakEnabled", speakEnabled);
             sys.put("voiceMode", voiceMode);
-            sys.put("selected", String.join(",", selectedStreams));
+            synchronized (selectedStreams) {
+                sys.put("selected", String.join(",", selectedStreams));
+            }
         } catch (Throwable ignored) {
         }
         arr.put(sys);
@@ -888,10 +907,15 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (lim >= 1 && lim <= 60) gpsSpeedLimitKmh = lim;
             } catch (Throwable ignored) { }
 
-            // 权威流被取消勾选时立即 relinquish，避免等 10 秒超时才换流
-            if (speakType > 0 && !selectedStreams.isEmpty()
-                    && !selectedStreams.contains("all")
-                    && !selectedStreams.contains(String.valueOf(speakType))) {
+            // 权威流被取消勾选时立即 relinquish，避免等 10 秒超时才换流。
+            // 在锁内取判断结果，避免遍历与 UI/调度线程并发修改 selectedStreams。
+            boolean relinquish;
+            synchronized (selectedStreams) {
+                relinquish = speakType > 0 && !selectedStreams.isEmpty()
+                        && !selectedStreams.contains("all")
+                        && !selectedStreams.contains(String.valueOf(speakType));
+            }
+            if (relinquish) {
                 synchronized (HookMain.class) {
                     speakType = -1;
                     lastAnnouncedRemain = -1;

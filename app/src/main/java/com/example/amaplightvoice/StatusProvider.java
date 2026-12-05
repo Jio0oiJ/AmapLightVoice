@@ -110,7 +110,13 @@ public final class StatusProvider extends ContentProvider {
     @Override
     public int delete(Uri uri, String selection, String[] selectionArgs) {
         if (MATCHER.match(uri) == UriMatcher.NO_MATCH) return 0;
-        storeFor(uri).edit().clear().apply();
+        // install 只在 Application.onCreate 上报一次，全清后首页会永久显示
+        // “未收到模块上报”，直到高德重启。清除统计时保留这一项。
+        SharedPreferences store = storeFor(uri);
+        String install = store.getString("install", null);
+        SharedPreferences.Editor e = store.edit().clear();
+        if (install != null) e.putString("install", install);
+        e.apply();
         return 1;
     }
 
