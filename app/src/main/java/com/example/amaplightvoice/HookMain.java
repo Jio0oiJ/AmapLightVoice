@@ -55,8 +55,10 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final int TRIGGER_REMAIN = 5;
     // 播报权威流：26034(地图权威读数) 优先，10 秒无数据才允许其它流接管。
     // 多流共用同一去重 key 会因秒数偏差互相 reset 导致同一路口重复播报。
-    private static int speakType = -1;
-    private static long speakTypeMs = 0;
+    // handleCountdown(事件线程,HookMain.class锁) 写，readConfig(调度线程,selectedStreams锁) 读，
+    // 两把锁不同，必须 volatile 保证跨线程可见性
+    private static volatile int speakType = -1;
+    private static volatile long speakTypeMs = 0;
     private static int lastAnnouncedRemain = -1;
     private static int lastGpsBlockRemain = -1;
     // 最小播报间隔：权威流切换（26034 停发→26403 接管）时同一路口会再次到达 5 秒，
@@ -132,7 +134,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.1 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.2 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -312,6 +314,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 streams.put(type, st);
             }
             st.count++;
+            st.light = st.light || light; // 同一 type 后续出现红绿灯 payload 时补标记
             st.lastMs = System.currentTimeMillis();
             st.source = shortFrom(from);
             // 红绿灯流保留更长原文，其它流保留摘要
@@ -626,8 +629,11 @@ public final class HookMain implements IXposedHookLoadPackage {
             int n = 0;
             for (File f : files) {
                 String name = f.getName();
-                if (name.startsWith("amaplightvoice_") && !name.startsWith(keep)
-                        && name.endsWith(".mp3")) {
+                boolean isVoiceCache = name.startsWith("amaplightvoice_")
+                        && (name.endsWith(".mp3") || name.endsWith(".tmp"));
+                if (!isVoiceCache) continue;
+                // 旧版本缓存全删；当前版本只删写入中途被杀残留的 .tmp，保留 .mp3
+                if (!name.startsWith(keep) || name.endsWith(".tmp")) {
                     if (f.delete()) n++;
                 }
             }
