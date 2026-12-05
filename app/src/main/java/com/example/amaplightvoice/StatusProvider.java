@@ -33,7 +33,7 @@ public final class StatusProvider extends ContentProvider {
     };
     private static final String[] CONFIG_COLS = new String[]{
             "selected", "carMode", "speakEnabled", "voiceMode", "allStreams",
-            "clockOffsetMode", "clockOffsetSec", "gpsSpeedGate"
+            "clockOffsetMode", "clockOffsetSec", "gpsSpeedGate", "gpsSpeedLimitKmh"
     };
     private static final String[] STREAMS_COLS = new String[]{
             "catalog", "tick"

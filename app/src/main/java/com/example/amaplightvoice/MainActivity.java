@@ -81,7 +81,7 @@ public final class MainActivity extends Activity {
         root.addView(header, lp());
         TextView appName = text("高德红绿灯语音提醒", 20, Color.WHITE, true);
         header.addView(appName, lp());
-        TextView appSub = text("v4.0.5 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
+        TextView appSub = text("v4.0.8 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
                 0xFFE0F2FE, false);
         appSub.setPadding(0, dp(4), 0, 0);
         header.addView(appSub, lp());
@@ -263,10 +263,13 @@ public final class MainActivity extends Activity {
         vSpeak.setText("已播报：" + speak + " 次");
         vMedia.setText("媒体音量：" + media + "/" + mediaMax + "（媒体通道）");
         if (sys != null && sys.optBoolean("gpsSpeedGate", false)) {
+            int lim = sys.optInt("gpsSpeedLimitKmh", 3);
             double kmh = sys.optDouble("gpsSpeedKmh", -1d);
+            boolean hasSpeed = sys.optBoolean("gpsHasSpeed", false);
             vGps.setVisibility(View.VISIBLE);
-            vGps.setText("GPS 限速：<3 km/h（当前 "
-                    + (kmh < 0 ? "无定位" : String.format(Locale.getDefault(), "%.1f", kmh)) + "）");
+            vGps.setText("GPS 限速：<" + lim + " km/h（当前 "
+                    + (!hasSpeed || kmh < 0 ? "无有效速度定位"
+                    : String.format(Locale.getDefault(), "%.1f", kmh) + " km/h") + "）");
         } else {
             vGps.setVisibility(View.GONE);
         }

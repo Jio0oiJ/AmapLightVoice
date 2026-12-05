@@ -61,7 +61,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String VOICE_DING = "ding";
     // 缓存版本：asset 内容变更时必须递增，否则高德 cache 里旧的男声音频会被命中
     private static final String VOICE_CACHE_VER = "v4";
-    private static String voiceMode = VOICE_COUNTDOWN;
+    private static volatile String voiceMode = VOICE_COUNTDOWN;
     private static int activeStreamType = -1;   // 当前用于播报判断的红绿灯流
     // 高德 26034.countDownStatus 是地图显示用的权威秒数；26403 的 stime/etime
     // 用本机时间相减实测比地图大 2~3 秒。默认先减 2 秒与地图对齐；若 26034
@@ -100,13 +100,15 @@ public final class HookMain implements IXposedHookLoadPackage {
         selectedStreams.add("26403");
         selectedStreams.add("26035");
     }
-    private static boolean speakEnabled = true;   // 配置为空即默认启用
-    private static boolean gpsSpeedGate = false;  // 勾选后仅低速(<3km/h)播报
-    private static final float GPS_MAX_SPEED_MPS = 3f / 3.6f;
+    private static volatile boolean speakEnabled = true;   // 配置为空即默认启用
+    private static volatile boolean gpsSpeedGate = false;  // 勾选后仅低速播报
+    private static volatile int gpsSpeedLimitKmh = 3;      // 用户可调限速，默认 3 km/h
     private static MediaPlayer mediaPlayer;   // 单例，避免重叠播放
     private static LocationManager locationManager;
     private static volatile float lastSpeedMps = -1f;
-    private static volatile long lastSpeedMs = 0L;
+    private static volatile long lastSpeedMs = 0L;      // 定位自身的时间戳(location.getTime)
+    private static volatile long lastSpeedRecvMs = 0L;  // 收到定位的墙上时间
+    private static volatile boolean hasGpsSpeed = false; // 定位是否真的带速度
     private static volatile boolean scanAllStreams = false; // 仅二级配置页打开时为 true
     private static boolean configLoaded = false;
 
@@ -121,7 +123,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.0.5 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.0.8 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -469,7 +471,8 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (lastGpsBlockRemain != remain) {
                     lastGpsBlockRemain = remain;
                     appendLog("GPS gate blocked, speedKmh=" + String.format(Locale.getDefault(),
-                            "%.1f", Math.max(0f, lastSpeedMps) * 3.6f));
+                            "%.1f", hasGpsSpeed ? Math.max(0f, lastSpeedMps) * 3.6f : -1f)
+                            + " limit=" + gpsSpeedLimitKmh + "km/h");
                 }
                 return;
             }
@@ -517,12 +520,34 @@ public final class HookMain implements IXposedHookLoadPackage {
         }
     }
 
-    /** GPS 低速门槛：勾选后必须有 10 秒内有效速度且 <3km/h 才播报。 */
+    /** GPS 低速门槛：勾选后必须有新鲜且带速度的定位，且速度 < 用户设定阈值才播报。 */
     private static boolean gpsAllowsSpeak() {
         if (!gpsSpeedGate) return true;
-        long age = System.currentTimeMillis() - lastSpeedMs;
-        if (lastSpeedMps < 0f || age < 0 || age > 10000L) return false;
-        return lastSpeedMps < GPS_MAX_SPEED_MPS;
+        // 无有效定位 / 定位不带速度 / 定位超过 5 秒未更新：一律不播报（宁可漏报不误报）
+        if (!hasGpsSpeed || lastSpeedMps < 0f) return false;
+        long now = System.currentTimeMillis();
+        long fixAge = now - lastSpeedMs;          // 定位数据本身的新旧
+        long recvAge = now - lastSpeedRecvMs;     // 距离收到定位的时间
+        if (fixAge < -5000L || fixAge > 5000L || recvAge < 0 || recvAge > 5000L) return false;
+        return lastSpeedMps * 3.6f < gpsSpeedLimitKmh;
+    }
+
+    /** 接收定位：只有带速度且数据新鲜的定位才更新，避免静止/陈旧定位导致高速误播。 */
+    private static void acceptLocation(Location location) {
+        if (location == null) return;
+        long now = System.currentTimeMillis();
+        long fixAge = now - location.getTime();
+        if (fixAge < -5000L || fixAge > 5000L) return; // 陈旧定位直接丢弃
+        if (!location.hasSpeed()) return;               // 无速度字段：视为未知，禁止播报
+        synchronized (HookMain.class) {
+            // 只接受更新的定位，避免 NETWORK/GPS 回退覆盖
+            if (location.getTime() >= lastSpeedMs) {
+                lastSpeedMps = Math.max(0f, location.getSpeed());
+                lastSpeedMs = location.getTime();
+                lastSpeedRecvMs = now;
+                hasGpsSpeed = true;
+            }
+        }
     }
 
     /** 用高德进程已有的定位权限读取 GPS 速度；无权限或定位关闭时保持未知。 */
@@ -531,36 +556,25 @@ public final class HookMain implements IXposedHookLoadPackage {
         try {
             locationManager = (LocationManager) ctx.getSystemService(Context.LOCATION_SERVICE);
             if (locationManager == null) return;
-            Location last = null;
-            try { last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER); }
-            catch (Throwable ignored) { }
-            if (last == null) {
-                try { last = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER); }
-                catch (Throwable ignored) { }
-            }
-            if (last != null) {
-                lastSpeedMps = last.getSpeed();
-                lastSpeedMs = System.currentTimeMillis();
-            }
             LocationListener listener = new LocationListener() {
-                @Override public void onLocationChanged(Location location) {
-                    if (location != null) {
-                        lastSpeedMps = location.hasSpeed() ? location.getSpeed() : 0f;
-                        lastSpeedMs = System.currentTimeMillis();
-                    }
-                }
+                @Override public void onLocationChanged(Location location) { acceptLocation(location); }
                 @Override public void onStatusChanged(String provider, int status, Bundle extras) { }
                 @Override public void onProviderEnabled(String provider) { }
                 @Override public void onProviderDisabled(String provider) { }
             };
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER,
-                        1000L, 0f, listener);
-            } else if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER,
-                        1000L, 0f, listener);
+            boolean any = false;
+            // GPS 与 NETWORK 都注册，取最新有效速度；室内/车机 NETWORK 常比 GPS 先有速度
+            for (String provider : new String[]{LocationManager.GPS_PROVIDER,
+                    LocationManager.NETWORK_PROVIDER}) {
+                try {
+                    if (!locationManager.isProviderEnabled(provider)) continue;
+                    Location last = locationManager.getLastKnownLocation(provider);
+                    acceptLocation(last);
+                    locationManager.requestLocationUpdates(provider, 1000L, 0f, listener);
+                    any = true;
+                } catch (Throwable ignored) { }
             }
-            appendLog("GPS speed listener started");
+            appendLog("GPS speed listener started=" + any);
         } catch (Throwable t) {
             appendLog("GPS speed listener failed: " + t);
         }
@@ -723,7 +737,9 @@ public final class HookMain implements IXposedHookLoadPackage {
             sys.put("offsetMode", manualOffsetMode ? "manual" : "auto");
             sys.put("lightState", currentLightState);
             sys.put("gpsSpeedGate", gpsSpeedGate);
-            sys.put("gpsSpeedKmh", lastSpeedMps < 0f ? -1f : lastSpeedMps * 3.6f);
+            sys.put("gpsSpeedLimitKmh", gpsSpeedLimitKmh);
+            sys.put("gpsHasSpeed", hasGpsSpeed);
+            sys.put("gpsSpeedKmh", hasGpsSpeed ? Math.max(0f, lastSpeedMps) * 3.6f : -1f);
             sys.put("scanAllStreams", scanAllStreams);
             sys.put("speakEnabled", speakEnabled);
             sys.put("voiceMode", voiceMode);
@@ -796,7 +812,9 @@ public final class HookMain implements IXposedHookLoadPackage {
             String om = col(c, "clockOffsetMode");
             String ov = col(c, "clockOffsetSec");
             String ag = col(c, "gpsSpeedGate");
+            String al = col(c, "gpsSpeedLimitKmh");
             String as = col(c, "allStreams");
+
             // 读数校正：manual=用 UI 秒数（播报与监控共用），auto=原有自学习
             boolean manual = "manual".equals(om);
             int manualVal = DEFAULT_CLOCK_OFFSET_SEC;
@@ -834,11 +852,16 @@ public final class HookMain implements IXposedHookLoadPackage {
                     }
                 }
             }
+            // 仅识别到有效值时更新语音，空值/读取异常时保留上次选择，避免偶发回退到默认倒计时
             if (VOICE_DING.equals(vm)) voiceMode = VOICE_DING;
             else if (VOICE_GREENSOON.equals(vm)) voiceMode = VOICE_GREENSOON;
-            else voiceMode = VOICE_COUNTDOWN;
+            else if (VOICE_COUNTDOWN.equals(vm)) voiceMode = VOICE_COUNTDOWN;
             speakEnabled = !"0".equals(sp); // 空/1 = 启用
             gpsSpeedGate = "1".equals(ag);
+            try {
+                int lim = Integer.parseInt(al == null ? "" : al.trim());
+                if (lim >= 1 && lim <= 60) gpsSpeedLimitKmh = lim;
+            } catch (Throwable ignored) { }
 
             boolean newScanAll = "1".equals(as);
             if (scanAllStreams && !newScanAll) {
@@ -857,7 +880,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 configLoaded = true;
                 appendLog("config loaded: speak=" + speakEnabled
                         + " voice=" + voiceMode + " selected=" + sel
-                        + " gpsGate=" + gpsSpeedGate
+                        + " gpsGate=" + gpsSpeedGate + " gpsLimit=" + gpsSpeedLimitKmh
                         + " offset=" + (manual ? "manual " : "auto ") + clockOffsetSec);
             }
         } catch (Throwable ignored) {

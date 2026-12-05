@@ -14,6 +14,7 @@ import android.widget.CompoundButton;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.SeekBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -37,6 +38,9 @@ public final class StreamsActivity extends Activity {
     private RadioGroup rgVoice;
     private RadioGroup rgOffset;
     private TextView offsetValue;
+    private SeekBar sbGpsLimit;
+    private TextView gpsLimitValue;
+    private int gpsSpeedLimit = 3;
     private int manualOffset = -2;
     private final Set<String> selected = new HashSet<>();
     private final Map<String, CheckBox> boxes = new LinkedHashMap<>();
@@ -67,7 +71,7 @@ public final class StreamsActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(sv);
 
-        root.addView(title("播报设置 / 数据流 v4.0.5"));
+        root.addView(title("播报设置 / 数据流 v4.0.8"));
         TextView hint = new TextView(this);
         hint.setTextSize(12);
         hint.setText("本页打开时才采集全部数据流；退出后只处理勾选流，降低处理时间。\n"
@@ -84,10 +88,45 @@ public final class StreamsActivity extends Activity {
         root.addView(cbSpeak);
 
         cbGpsGate = new CheckBox(this);
-        cbGpsGate.setText("仅 GPS 速度 <3 km/h 时播报（无有效定位则不播报）");
+        cbGpsGate.setText("启用 GPS 限速（无有效定位 / 定位不带速度则不播报）");
         cbGpsGate.setChecked(false);
         cbGpsGate.setOnCheckedChangeListener((b, v) -> saveConfig());
         root.addView(cbGpsGate);
+
+        LinearLayout gpsRow = new LinearLayout(this);
+        gpsRow.setOrientation(LinearLayout.HORIZONTAL);
+        gpsRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView gpsLabel = new TextView(this);
+        gpsLabel.setTextSize(13);
+        gpsLabel.setText("限速阈值");
+        gpsLimitValue = new TextView(this);
+        gpsLimitValue.setTextSize(14);
+        gpsLimitValue.setText(gpsSpeedLimit + " km/h");
+        sbGpsLimit = new SeekBar(this);
+        sbGpsLimit.setMax(29); // 1~30 km/h
+        sbGpsLimit.setProgress(gpsSpeedLimit - 1);
+        sbGpsLimit.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                gpsSpeedLimit = progress + 1;
+                gpsLimitValue.setText(gpsSpeedLimit + " km/h");
+                saveConfig();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        gpsLabel.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        gpsLimitValue.setLayoutParams(new LinearLayout.LayoutParams(dp(58),
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        sbGpsLimit.setLayoutParams(glp);
+        gpsRow.addView(gpsLabel);
+        gpsRow.addView(sbGpsLimit);
+        gpsRow.addView(gpsLimitValue);
+        gpsRow.setPadding(0, 0, 0, dp(4));
+        root.addView(gpsRow);
 
         TextView voiceHint = new TextView(this);
         voiceHint.setTextSize(13);
@@ -281,6 +320,13 @@ public final class StreamsActivity extends Activity {
                 cbGpsGate.setOnCheckedChangeListener(null);
                 cbGpsGate.setChecked("1".equals(val(c, "gpsSpeedGate")));
                 cbGpsGate.setOnCheckedChangeListener((b, v) -> saveConfig());
+                try {
+                    String lim = val(c, "gpsSpeedLimitKmh");
+                    int lv = Integer.parseInt(lim == null ? "" : lim.trim());
+                    if (lv >= 1 && lv <= 30) gpsSpeedLimit = lv;
+                } catch (Throwable ignored) { }
+                sbGpsLimit.setProgress(gpsSpeedLimit - 1);
+                gpsLimitValue.setText(gpsSpeedLimit + " km/h");
                 rgVoice.setOnCheckedChangeListener(null);
                 String vm = val(c, "voiceMode");
                 rgVoice.check("ding".equals(vm) ? 3
@@ -305,6 +351,7 @@ public final class StreamsActivity extends Activity {
         v.put("selected", selected.isEmpty() ? "all" : String.join(",", selected));
         v.put("speakEnabled", cbSpeak.isChecked() ? "1" : "0");
         v.put("gpsSpeedGate", cbGpsGate.isChecked() ? "1" : "0");
+        v.put("gpsSpeedLimitKmh", String.valueOf(gpsSpeedLimit));
         int voiceId = rgVoice.getCheckedRadioButtonId();
         v.put("voiceMode", voiceId == 3 ? "ding"
                 : voiceId == 2 ? "greensoon" : "countdown");
@@ -343,9 +390,12 @@ public final class StreamsActivity extends Activity {
                             ? "叮叮提示音" : "greensoon".equals(vm)
                             ? "红灯即将变绿" : "倒计时（三、二、一）"));
                     if (o.optBoolean("gpsSpeedGate", false)) {
+                        int lim = o.optInt("gpsSpeedLimitKmh", gpsSpeedLimit);
                         float kmh = (float) o.optDouble("gpsSpeedKmh", -1d);
-                        sysView.append("\nGPS 限速：<3 km/h（当前 "
-                                + (kmh < 0 ? "无定位" : String.format("%.1f", kmh) + " km/h") + "）");
+                        boolean hasSpeed = o.optBoolean("gpsHasSpeed", false);
+                        sysView.append("\nGPS 限速：<" + lim + " km/h（当前 "
+                                + (!hasSpeed || kmh < 0 ? "无有效速度定位"
+                                : String.format("%.1f", kmh) + " km/h") + "）");
                     }
                     String om = o.optString("offsetMode", "auto");
                     sysView.append("\n读数校正：" + o.optInt("clockOffsetSec", -2)
