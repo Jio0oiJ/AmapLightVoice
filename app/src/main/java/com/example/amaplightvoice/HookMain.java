@@ -132,7 +132,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.0 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.1 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -146,21 +146,27 @@ public final class HookMain implements IXposedHookLoadPackage {
                         Runnable forceTask = new Runnable() {
                             @Override
                             public void run() {
-                                readConfig();
-                                boolean ke4, vd1, any;
-                                synchronized (registered) {
-                                    ke4 = registered.contains("ke4$a");
-                                    vd1 = registered.contains("vd1$a");
-                                }
-                                any = ke4 || vd1;
-                                if (!any) {
-                                    // 只主动激活 ke4（真机验证可用）。vd1 由高德在
-                                    // CarWith 环境自行注册，主动 force what=6 会引发高德报错。
-                                    forceKe4();
+                                try {
+                                    readConfig();
+                                    boolean ke4, vd1, any;
+                                    synchronized (registered) {
+                                        ke4 = registered.contains("ke4$a");
+                                        vd1 = registered.contains("vd1$a");
+                                    }
+                                    any = ke4 || vd1;
+                                    if (!any) {
+                                        // 只主动激活 ke4（真机验证可用）。vd1 由高德在
+                                        // CarWith 环境自行注册，主动 force what=6 会引发高德报错。
+                                        forceKe4();
+                                        fh.postDelayed(this, 4000);
+                                    } else {
+                                        appendLog("receiver registered (ke4=" + ke4 + " vd1=" + vd1
+                                                + "), auto mode stop forcing");
+                                    }
+                                } catch (Throwable t) {
+                                    // 递归任务抛异常会永久停止 force，必须兜住并续跑
+                                    appendLog("FORCE TASK ERROR " + t);
                                     fh.postDelayed(this, 4000);
-                                } else {
-                                    appendLog("receiver registered (ke4=" + ke4 + " vd1=" + vd1
-                                            + "), auto mode stop forcing");
                                 }
                             }
                         };
@@ -333,6 +339,7 @@ public final class HookMain implements IXposedHookLoadPackage {
         int type = root.optInt("eventType", -1);
 
         // 形态一：26034 {"lightStatus":x,"countDownStatus":n}
+        // 宽松匹配：真机上 type 字段可能不准，只要带权威字段就按该形态解析
         if (type == 26034 || root.has("countDownStatus")) {
             int lightStatus = root.optInt("lightStatus", -1);
             int cd = root.optInt("countDownStatus", -1);
@@ -645,12 +652,18 @@ public final class HookMain implements IXposedHookLoadPackage {
                     log("asset not found: " + asset);
                     return;
                 }
-                try (OutputStream out = new FileOutputStream(f)) {
+                // 先写临时文件再改名：写入中途被杀不会留下半截音频被下次命中
+                File tmp = new File(ctx.getCacheDir(), f.getName() + ".tmp");
+                try (OutputStream out = new FileOutputStream(tmp)) {
                     byte[] buf = new byte[8192];
                     int r;
                     while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
                 } finally {
                     try { in.close(); } catch (Throwable ignored) { }
+                }
+                if (!tmp.renameTo(f)) {
+                    log("rename voice cache failed: " + asset);
+                    return;
                 }
             }
             // 先释放上一次播放，避免多个事件重叠播报
@@ -660,31 +673,40 @@ public final class HookMain implements IXposedHookLoadPackage {
             }
             MediaPlayer mp = new MediaPlayer();
             mediaPlayer = mp;
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-            mp.setAudioAttributes(attrs);
-            mp.setDataSource(f.getAbsolutePath());
-            mp.setOnCompletionListener(player -> {
-                try { player.release(); } catch (Throwable ignored) { }
+            try {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                mp.setAudioAttributes(attrs);
+                mp.setDataSource(f.getAbsolutePath());
+                mp.setOnCompletionListener(player -> {
+                    try { player.release(); } catch (Throwable ignored) { }
+                    synchronized (HookMain.class) {
+                        if (mediaPlayer == player) mediaPlayer = null;
+                    }
+                });
+                mp.setOnErrorListener((player, what, extra) -> {
+                    try { player.release(); } catch (Throwable ignored) { }
+                    synchronized (HookMain.class) {
+                        if (mediaPlayer == player) mediaPlayer = null;
+                    }
+                    return true;
+                });
+                // 必须先设 listener 再 prepareAsync，否则本地文件准备过快会错过回调
+                mp.setOnPreparedListener(MediaPlayer::start);
+                mp.prepareAsync(); // 异步准备，不阻塞事件回调线程（可能是主线程）
+                int sc = speakCount.incrementAndGet();
+                report(StatusProvider.STATUS_URI, "speak", String.valueOf(sc));
+                log("played " + asset + " (voiceMode=" + voiceMode + ") on MEDIA only");
+            } catch (Throwable setup) {
+                // 初始化失败必须把 mediaPlayer 置空并释放，避免下次 reset 一个脏对象
+                try { mp.release(); } catch (Throwable ignored) { }
                 synchronized (HookMain.class) {
-                    if (mediaPlayer == player) mediaPlayer = null;
+                    if (mediaPlayer == mp) mediaPlayer = null;
                 }
-            });
-            mp.setOnErrorListener((player, what, extra) -> {
-                try { player.release(); } catch (Throwable ignored) { }
-                synchronized (HookMain.class) {
-                    if (mediaPlayer == player) mediaPlayer = null;
-                }
-                return true;
-            });
-            // 必须先设 listener 再 prepareAsync，否则本地文件准备过快会错过回调
-            mp.setOnPreparedListener(MediaPlayer::start);
-            mp.prepareAsync(); // 异步准备，不阻塞事件回调线程（可能是主线程）
-            int sc = speakCount.incrementAndGet();
-            report(StatusProvider.STATUS_URI, "speak", String.valueOf(sc));
-            log("played " + asset + " (voiceMode=" + voiceMode + ") on MEDIA only");
+                throw setup;
+            }
         } catch (Throwable t) {
             log("play " + asset + " failed: " + t);
         }
@@ -706,22 +728,28 @@ public final class HookMain implements IXposedHookLoadPackage {
         if (flushScheduler != null) return;
         flushScheduler = Executors.newSingleThreadScheduledExecutor();
         flushScheduler.scheduleAtFixedRate(() -> {
-            // 1) 读配置（UI 侧修改）
-            readConfig();
-            // 2) 事件流文本
-            String text;
-            synchronized (eventLog) {
-                StringBuilder sb = new StringBuilder();
-                for (String s : eventLog) sb.append(s).append('\n');
-                text = sb.toString();
+            // 必须整体捕获：scheduleAtFixedRate 的任务一旦抛出未捕获异常，
+            // 后续所有周期都会被取消，全局刷新永久停摆。
+            try {
+                // 1) 读配置（UI 侧修改）
+                readConfig();
+                // 2) 事件流文本
+                String text;
+                synchronized (eventLog) {
+                    StringBuilder sb = new StringBuilder();
+                    for (String s : eventLog) sb.append(s).append('\n');
+                    text = sb.toString();
+                }
+                if (text.length() > 24000) text = text.substring(text.length() - 24000);
+                report(StatusProvider.STATUS_URI, "events", text);
+                report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount.get()));
+                report(StatusProvider.STATUS_URI, "tick", now());
+                // 3) 数据流目录（所有捕获到的 eventType）
+                report(StatusProvider.STREAMS_URI, "catalog", buildCatalog());
+                report(StatusProvider.STREAMS_URI, "tick", now());
+            } catch (Throwable t) {
+                appendLog("FLUSH ERROR " + t);
             }
-            if (text.length() > 24000) text = text.substring(text.length() - 24000);
-            report(StatusProvider.STATUS_URI, "events", text);
-            report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount.get()));
-            report(StatusProvider.STATUS_URI, "tick", now());
-            // 3) 数据流目录（所有捕获到的 eventType）
-            report(StatusProvider.STREAMS_URI, "catalog", buildCatalog());
-            report(StatusProvider.STREAMS_URI, "tick", now());
         }, 0, 1, TimeUnit.SECONDS);
     }
 
@@ -904,7 +932,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             gpsSpeedGate = "1".equals(ag);
             try {
                 int lim = Integer.parseInt(al == null ? "" : al.trim());
-                if (lim >= 1 && lim <= 60) gpsSpeedLimitKmh = lim;
+                if (lim >= 1 && lim <= 30) gpsSpeedLimitKmh = lim;
             } catch (Throwable ignored) { }
 
             // 权威流被取消勾选时立即 relinquish，避免等 10 秒超时才换流。

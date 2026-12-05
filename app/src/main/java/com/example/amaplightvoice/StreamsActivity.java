@@ -71,7 +71,7 @@ public final class StreamsActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(sv);
 
-        root.addView(title("播报设置 / 数据流 v4.1.0"));
+        root.addView(title("播报设置 / 数据流 v4.1.1"));
         TextView hint = new TextView(this);
         hint.setTextSize(12);
         hint.setText("本页打开时才采集全部数据流；退出后只处理勾选流，降低处理时间。\n"
@@ -137,7 +137,7 @@ public final class StreamsActivity extends Activity {
         rgVoice.setOrientation(RadioGroup.VERTICAL);
         RadioButton rbCountdown = new RadioButton(this);
         rbCountdown.setId(1);
-        rbCountdown.setText("倒计时（三、二、一）");
+        rbCountdown.setText("倒计时（剩 5 秒播一次）");
         RadioButton rbGreenSoon = new RadioButton(this);
         rbGreenSoon.setId(2);
         rbGreenSoon.setText("红灯即将变绿");
@@ -388,7 +388,7 @@ public final class StreamsActivity extends Activity {
                     String vm = o.optString("voiceMode", "countdown");
                     sysView.append("\n语音：" + ("ding".equals(vm)
                             ? "叮叮提示音" : "greensoon".equals(vm)
-                            ? "红灯即将变绿" : "倒计时（三、二、一）"));
+                            ? "红灯即将变绿" : "倒计时（剩 5 秒播一次）"));
                     if (o.optBoolean("gpsSpeedGate", false)) {
                         int lim = o.optInt("gpsSpeedLimitKmh", gpsSpeedLimit);
                         float kmh = (float) o.optDouble("gpsSpeedKmh", -1d);
@@ -398,9 +398,11 @@ public final class StreamsActivity extends Activity {
                                 : String.format("%.1f", kmh) + " km/h") + "）");
                     }
                     String om = o.optString("offsetMode", "auto");
-                    sysView.append("\n读数校正：" + o.optInt("clockOffsetSec", -2)
+                    int sysOffset = o.optInt("clockOffsetSec", -2);
+                    sysView.append("\n读数校正：" + sysOffset
                             + " 秒（" + ("manual".equals(om) ? "手动" : "自动") + "）");
-                    offsetValue.setText(o.optInt("clockOffsetSec", -2) + " 秒");
+                    // 手动模式以本地值为准：每秒刷新不得冲掉用户刚点的 ±1 秒
+                    if (!"manual".equals(om)) offsetValue.setText(sysOffset + " 秒");
                     continue;
                 }
                 String id = String.valueOf(type);

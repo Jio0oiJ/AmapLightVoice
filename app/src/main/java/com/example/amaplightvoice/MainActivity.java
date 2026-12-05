@@ -81,7 +81,7 @@ public final class MainActivity extends Activity {
         root.addView(header, lp());
         TextView appName = text("高德红绿灯语音提醒", 20, Color.WHITE, true);
         header.addView(appName, lp());
-        TextView appSub = text("v4.1.0 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
+        TextView appSub = text("v4.1.1 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
                 0xFFE0F2FE, false);
         appSub.setPadding(0, dp(4), 0, 0);
         header.addView(appSub, lp());
@@ -220,7 +220,10 @@ public final class MainActivity extends Activity {
                     continue;
                 }
                 if (!o.optBoolean("light") || !o.optBoolean("monitored", true)) continue;
-                if (chosen == null && o.optInt("remain", -1) >= 0) chosen = o;
+                if (o.optInt("remain", -1) < 0) continue;
+                // 选数据最新鲜的流，避免 activeType 尚未设置时选到过期的旧结构流
+                if (chosen == null || o.optLong("ageSec", Long.MAX_VALUE)
+                        < chosen.optLong("ageSec", Long.MAX_VALUE)) chosen = o;
             }
         } catch (Throwable ignored) {
         }
@@ -249,7 +252,7 @@ public final class MainActivity extends Activity {
         String lightState = sys == null ? "" : sys.optString("lightState", "");
         String voiceLabel = ("ding".equals(voiceMode)) ? "叮叮提示音（现成音效）"
                 : ("晓晓女声 · " + ("greensoon".equals(voiceMode)
-                ? "红灯即将变绿" : "倒计时（三二一）"));
+                ? "红灯即将变绿" : "倒计时（剩 5 秒播一次）"));
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         int media = am == null ? -1 : am.getStreamVolume(AudioManager.STREAM_MUSIC);
         int mediaMax = am == null ? -1 : am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
@@ -313,31 +316,38 @@ public final class MainActivity extends Activity {
         final String asset = "ding".equals(voiceMode) ? "voice_ding.mp3"
                 : "greensoon".equals(voiceMode) ? "voice_greensoon.mp3"
                 : "voice_countdown.mp3";
+        android.content.res.AssetFileDescriptor afd = null;
+        MediaPlayer mp = null;
         try {
-            android.content.res.AssetFileDescriptor afd = getAssets().openFd(asset);
-            MediaPlayer mp = new MediaPlayer();
+            afd = getAssets().openFd(asset);
+            mp = new MediaPlayer();
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build();
             mp.setAudioAttributes(attrs);
             mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+            final android.content.res.AssetFileDescriptor toClose = afd;
             mp.setOnCompletionListener(player -> {
                 try { player.release(); } catch (Throwable ignored) { }
-                try { afd.close(); } catch (Throwable ignored) { }
+                try { toClose.close(); } catch (Throwable ignored) { }
             });
             mp.setOnErrorListener((player, what, extra) -> {
                 try { player.release(); } catch (Throwable ignored) { }
-                try { afd.close(); } catch (Throwable ignored) { }
+                try { toClose.close(); } catch (Throwable ignored) { }
                 return true;
             });
             mp.prepare();
             mp.start();
+            afd = null; // 交给 completion/error 回调释放
+            mp = null;
             ContentValues v = new ContentValues();
             v.put("detail", "UI 手动测试播报 " + now());
             getContentResolver().insert(StatusProvider.STATUS_URI, v);
             renderStatus();
         } catch (Throwable t) {
+            if (mp != null) { try { mp.release(); } catch (Throwable ignored) { } }
+            if (afd != null) { try { afd.close(); } catch (Throwable ignored) { } }
             vVoice.setText("测试播放失败：" + t);
         }
     }
