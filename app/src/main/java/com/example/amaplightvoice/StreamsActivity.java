@@ -71,7 +71,7 @@ public final class StreamsActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(sv);
 
-        root.addView(title("播报设置 / 数据流 v4.1.3"));
+        root.addView(title("播报设置 / 数据流 v4.1.4"));
         TextView hint = new TextView(this);
         hint.setTextSize(12);
         hint.setText("本页打开时才采集全部数据流；退出后只处理勾选流，降低处理时间。\n"
