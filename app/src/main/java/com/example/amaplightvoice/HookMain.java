@@ -70,7 +70,8 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String VOICE_DING = "ding";
     // 缓存版本：asset 内容变更时必须递增，否则高德 cache 里旧的男声音频会被命中
     private static final String VOICE_CACHE_VER = "v4";
-    private static volatile String voiceMode = VOICE_COUNTDOWN;
+    // 默认叮叮：冷启动配置未就绪时用提示音兜底，既不静默也不播默认321倒计时
+    private static volatile String voiceMode = VOICE_DING;
     private static volatile int activeStreamType = -1;   // 当前用于播报判断的红绿灯流
     // 高德 26034.countDownStatus 是地图显示用的权威秒数；26403 的 stime/etime
     // 用本机时间相减实测比地图大 2~3 秒。默认先减 2 秒与地图对齐；若 26034
@@ -140,7 +141,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.4 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.5 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -488,10 +489,6 @@ public final class HookMain implements IXposedHookLoadPackage {
         // 播报关闭时不得更新播报状态：否则关闭期间经过红灯会把 lastAnnouncedRemain 置 5，
         // 用户重新开启后同一路口（已降到 4/3/2）永远不会补播。
         if (!speakEnabled) return;
-        // 配置未成功加载前不播报：冷启动时 StatusProvider 可能尚未就绪，
-        // 此时 voiceMode 是静态初始值 countdown，会导致偶发播放默认321语音。
-        // readConfig 每秒重试，加载成功后再允许播报（宁可漏报不误播）。
-        if (!configLoaded) return;
         // 先做去重，只有“本轮确实要播报”时才检查 GPS，避免每帧刷日志
         synchronized (HookMain.class) {
             long now = System.currentTimeMillis();
