@@ -10,8 +10,8 @@ android {
         applicationId 'com.example.amaplightvoice'
         minSdk 24
         targetSdk 35
-        versionCode 38
-        versionName '4.1.5'
+        versionCode 39
+        versionName '4.1.6'
     }
 
     compileOptions {

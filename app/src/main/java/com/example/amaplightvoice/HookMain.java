@@ -1,8 +1,10 @@
 package com.example.amaplightvoice;
 
 import android.app.Application;
+import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.location.Location;
 import android.location.LocationListener;
@@ -141,9 +143,14 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.5 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.6 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
+                    // 高德冷启动时模块 App 可能仍处于 stopped 状态（被强行停止或
+                    // 安装后从未打开），此时其 ContentProvider 不会被系统拉起，
+                    // readConfig 的 query 失败 -> 用户配置读不到。显式启动一个
+                    // 无界面 Activity 把模块带出 stopped，provider 随即可用。
+                    wakeModuleApp();
                     readConfig();
                     startLocationUpdates();
                     // 自动兼容手机导航(ke4)与车机互联(vd1)：
@@ -537,6 +544,33 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static void resetCountdown(int type) {
         synchronized (HookMain.class) {
             if (speakType == -1 || speakType == type) lastAnnouncedRemain = -1;
+        }
+    }
+
+    /**
+     * 把模块 App 带出 Android 的 stopped 状态。
+     *
+     * Android 3.1+：被强行停止或从未打开过的应用处于 stopped，系统不会拉起它的
+     * ContentProvider。高德 hook 调 readConfig() 去 query 模块 provider 就会失败，
+     * 用户配置读不到，于是"必须手动打开一次 App 才有声音"。
+     * 唯一能让 stopped 应用恢复的正规途径是显式启动它的 Activity。这里启动一个
+     * Theme.NoDisplay 且立即 finish 的透明 Activity，用户无任何感知。
+     * 调用方是高德（前台应用），加 NEW_TASK 规避后台启动限制。
+     */
+    private static void wakeModuleApp() {
+        if (ctx == null) return;
+        try {
+            Intent i = new Intent();
+            i.setComponent(new ComponentName("com.example.amaplightvoice",
+                    "com.example.amaplightvoice.BootstrapActivity"));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            ctx.startActivity(i);
+            appendLog("woke module app out of stopped state");
+        } catch (Throwable t) {
+            // 部分 ROM 禁止后台应用启动外部 Activity；失败也无害：
+            // 定时刷新的 readConfig 仍会在模块被打开后读到配置。
+            appendLog("wake module app failed: " + t);
         }
     }
 
