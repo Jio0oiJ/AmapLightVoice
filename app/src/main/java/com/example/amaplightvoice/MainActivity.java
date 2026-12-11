@@ -198,13 +198,14 @@ public final class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
 
-        String voiceMode = "countdown";
+        String voiceMode = "ding";
         boolean cfgGpsGate = false;
         int cfgGpsLimit = 3;
         try (Cursor c = getContentResolver().query(StatusProvider.CONFIG_URI,
                 null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
-                voiceMode = val(c, "voiceMode", "countdown");
+                voiceMode = val(c, "voiceMode", "ding");
+                if (voiceMode.length() == 0) voiceMode = "ding";
                 cfgGpsGate = "1".equals(val(c, "gpsSpeedGate", "0"));
                 try { cfgGpsLimit = Integer.parseInt(val(c, "gpsSpeedLimitKmh", "3")); }
                 catch (Throwable ignored) { }
@@ -319,10 +320,13 @@ public final class MainActivity extends Activity {
     }
 
     private void playTest() {
-        String voiceMode = "countdown";
+        String voiceMode = "ding";
         try (Cursor c = getContentResolver().query(StatusProvider.CONFIG_URI,
                 null, null, null, null)) {
-            if (c != null && c.moveToFirst()) voiceMode = val(c, "voiceMode", "countdown");
+            if (c != null && c.moveToFirst()) {
+                voiceMode = val(c, "voiceMode", "ding");
+                if (voiceMode.length() == 0) voiceMode = "ding";
+            }
         } catch (Throwable ignored) {
         }
         final String asset = "ding".equals(voiceMode) ? "voice_ding.mp3"

@@ -151,6 +151,7 @@ public final class StreamsActivity extends Activity {
         rgVoice.addView(rbCountdown);
         rgVoice.addView(rbGreenSoon);
         rgVoice.addView(rbDing);
+        rgVoice.check(3); // 与 hook 默认值一致：配置缺失时是叮叮，不是老男声倒计时
         rgVoice.setOnCheckedChangeListener((group, checkedId) -> saveConfig());
         root.addView(rgVoice);
 
@@ -333,8 +334,8 @@ public final class StreamsActivity extends Activity {
                 gpsLimitValue.setText(gpsSpeedLimit + " km/h");
                 rgVoice.setOnCheckedChangeListener(null);
                 String vm = val(c, "voiceMode");
-                rgVoice.check("ding".equals(vm) ? 3
-                        : "greensoon".equals(vm) ? 2 : 1);
+                rgVoice.check("greensoon".equals(vm) ? 2
+                        : "countdown".equals(vm) ? 1 : 3);
                 rgVoice.setOnCheckedChangeListener((group, checkedId) -> saveConfig());
                 try {
                     String ov = val(c, "clockOffsetSec");

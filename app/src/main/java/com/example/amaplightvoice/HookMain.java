@@ -46,7 +46,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
     // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
-    private static final String VERSION = "v4.1.8";
+    private static final String VERSION = "v4.1.9";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
@@ -511,7 +511,9 @@ public final class HookMain implements IXposedHookLoadPackage {
                 lastGpsBlockRemain = -1;
                 return;
             }
-            if (remain != TRIGGER_REMAIN || lastAnnouncedRemain == TRIGGER_REMAIN) return;
+            // 本轮红灯已播过就不再播。不能只认 remain==5：事件丢帧时读数会从
+            // 6 直接跳到 4，死等 5 会导致整个路口静默。
+            if (lastAnnouncedRemain >= 0) return;
             // 权威流切换后同一路口可能再次到达 5 秒，最小间隔内不重复播报
             if (now - lastSpeakMs < MIN_SPEAK_INTERVAL_MS) return;
             if (!gpsAllowsSpeak()) {
@@ -523,12 +525,12 @@ public final class HookMain implements IXposedHookLoadPackage {
                 }
                 return;
             }
-            lastAnnouncedRemain = TRIGGER_REMAIN;
+            lastAnnouncedRemain = remain;
             lastSpeakMs = now;
             lastGpsBlockRemain = -1;
             activeStreamType = type; // 首页只显示实际触发播报的那条流
         }
-        String d = "红灯剩余 " + TRIGGER_REMAIN + " 秒，播放一次提醒，来源 "
+        String d = "红灯剩余 " + remain + " 秒，播放一次提醒，来源 "
                 + shortFrom(from) + "，type=" + type + "，" + now();
         log(d);
         report(StatusProvider.STATUS_URI, "detail", d);
@@ -928,30 +930,40 @@ public final class HookMain implements IXposedHookLoadPackage {
      * 权限差异）则退回 ContentProvider。返回数组顺序同 {@link #CFG_KEYS}。
      */
     private static String[] loadConfigValues() {
+        String[] out = new String[CFG_KEYS.length];
         // 主路径：XSharedPreferences
         try {
             if (cfgPrefs == null) {
                 cfgPrefs = new XSharedPreferences("com.example.amaplightvoice", "module_config");
             }
             cfgPrefs.reload();
-            String[] out = new String[CFG_KEYS.length];
+            boolean hasAny = false;
             for (int i = 0; i < CFG_KEYS.length; i++) {
                 out[i] = cfgPrefs.getString(CFG_KEYS[i], null);
+                if (out[i] != null && out[i].length() > 0) hasAny = true;
             }
-            return out;
+            // XSP 文件存在且读到内容才直接返回。LSPosed 的 XSharedPreferences
+            // 在文件不可读时不会抛异常，只会静默返回默认值，必须靠下面的 provider
+            // 二次校验识别这种“假成功”。
+            if (hasAny) return out;
         } catch (Throwable t) {
             appendLog("XSP read failed, fallback to provider: " + t);
         }
-        // 兜底：ContentProvider（模块进程存活时可用）
-        String[] out = new String[CFG_KEYS.length];
+        // 兜底：ContentProvider（模块进程存活时可用）。若它读到了值，说明 XSP
+        // 是静默失败，采用 provider；两者都空则是用户尚未保存过配置，用默认值。
         if (ctx == null) return out;
         try (android.database.Cursor c = ctx.getContentResolver().query(
                 StatusProvider.CONFIG_URI, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
+                String[] fb = new String[CFG_KEYS.length];
+                boolean hasAny = false;
                 for (int i = 0; i < CFG_KEYS.length; i++) {
                     int idx = c.getColumnIndex(CFG_KEYS[i]);
-                    out[i] = idx >= 0 ? c.getString(idx) : null;
+                    fb[i] = idx >= 0 ? c.getString(idx) : null;
+                    if (fb[i] != null && fb[i].length() > 0) hasAny = true;
                 }
+                // 只在确认 provider 有值时整体替换，避免半套配置
+                if (hasAny) return fb;
             }
         } catch (Throwable ignored) {
         }
@@ -1025,6 +1037,7 @@ public final class HookMain implements IXposedHookLoadPackage {
             synchronized (selectedStreams) {
                 relinquish = speakType > 0 && !selectedStreams.isEmpty()
                         && !selectedStreams.contains("all")
+                        && !selectedStreams.contains("car") // car = 车机来源全部流，不按 type 排除
                         && !selectedStreams.contains(String.valueOf(speakType));
             }
             if (relinquish) {
