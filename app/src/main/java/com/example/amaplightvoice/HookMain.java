@@ -46,7 +46,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
     // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
-    private static final String VERSION = "v4.1.9";
+    private static final String VERSION = "v4.2.0";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
@@ -205,10 +205,21 @@ public final class HookMain implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam p) {
                         Object a0 = p.args != null && p.args.length > 0 ? p.args[0] : null;
                         if (a0 == null) return;
-                        String rn = a0.getClass().getName();
+                        Class<?> rc = a0.getClass();
+                        String rn = rc.getName();
+                        // registerEventReceiver 可能有重载，首参不是接收器（Integer/String）。
+                        // 这类对象不能算“已注册”，否则 forceKe4 提前停止，冷启动收不到事件。
+                        // 反过来，已知接收器类即便 hook 失败（签名差异）也要记 registered，
+                        // 否则车机环境会误强启 ke4 状态机，引发高德报错。
+                        boolean plausible = rn.contains("ke4") || rn.contains("vd1")
+                                || rn.contains("carprojection") || rn.contains("CarProjection")
+                                || rn.contains("NaviCross") || rn.contains("MiniApp")
+                                || rn.contains("Navi");
+                        boolean hookedOk = hookReceiver(rc);
+                        if (!plausible && !hookedOk) return;
                         synchronized (registered) { registered.add(rn); }
-                        appendLog("REGISTER " + shortFrom(rn));
-                        hookReceiver(a0.getClass());
+                        appendLog("REGISTER " + shortFrom(rn)
+                                + (hookedOk ? "" : " (hook failed, counted only)"));
                     }
                 });
                 log("hooked NaviManager.registerEventReceiver");
@@ -245,7 +256,10 @@ public final class HookMain implements IXposedHookLoadPackage {
                                 if (payload instanceof JSONObject) {
                                     JSONObject jo = (JSONObject) payload;
                                     appendLog("STATE what=3 " + sample(jo.toString(), 800));
-                                    if (isSelected(3, "z96")) parseLightJson(jo, "z96");
+                                    // z96 的 what=3 本身就是红绿灯出口，默认勾选的 26034
+                                    // 代表此类权威读数；用 3 去匹配永远命中不了默认配置，
+                                    // 等于把这个备用数据源完全废掉。
+                                    if (isSelected(26034, "z96")) parseLightJson(jo, "z96");
                                 }
                             }
                         });
@@ -258,12 +272,12 @@ public final class HookMain implements IXposedHookLoadPackage {
         log("hooks installed");
     }
 
-    private static void hookReceiver(final Class<?> clazz) {
-        if (clazz == null) return;
+    /** @return 是否具备（或已成功挂上）onNaviEvent(String) 钩子。 */
+    private static boolean hookReceiver(final Class<?> clazz) {
+        if (clazz == null) return false;
         final String name = clazz.getName();
         synchronized (hooked) {
-            if (hooked.contains(name)) return;
-            hooked.add(name);
+            if (hooked.contains(name)) return true;
         }
         try {
             XposedHelpers.findAndHookMethod(clazz, "onNaviEvent", String.class, new XC_MethodHook() {
@@ -274,9 +288,12 @@ public final class HookMain implements IXposedHookLoadPackage {
                     }
                 }
             });
+            synchronized (hooked) { hooked.add(name); }
             log("hooked receiver " + name);
+            return true;
         } catch (Throwable t) {
             log("hook receiver " + name + " failed: " + t);
+            return false;
         }
     }
 

@@ -186,6 +186,7 @@ public final class StreamsActivity extends Activity {
         rbManual.setText("手动");
         rgOffset.addView(rbAuto);
         rgOffset.addView(rbManual);
+        rgOffset.check(1); // 默认自动，避免配置读取失败时两个单选项都不亮
         rgOffset.setOnCheckedChangeListener((group, checkedId) -> saveConfig());
         offsetBox.addView(rgOffset);
 
