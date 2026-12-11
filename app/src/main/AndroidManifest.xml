@@ -23,15 +23,6 @@
             android:exported="false"
             android:label="数据流管理" />
 
-        <!-- 无界面启动器：高德 hook 显式启动它，把本 App 带出 stopped 状态，
-             让 ContentProvider 恢复可用。不做任何 UI，onCreate 立即 finish。 -->
-        <activity
-            android:name=".BootstrapActivity"
-            android:exported="true"
-            android:theme="@android:style/Theme.NoDisplay"
-            android:excludeFromRecents="true"
-            android:noHistory="true" />
-
         <provider
             android:name=".StatusProvider"
             android:authorities="com.example.amaplightvoice.status"

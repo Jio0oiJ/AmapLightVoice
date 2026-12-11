@@ -1,11 +1,8 @@
 package com.example.amaplightvoice;
 
 import android.app.Application;
-import android.content.ComponentName;
 import android.content.ContentValues;
 import android.content.Context;
-import android.content.Intent;
-import android.database.Cursor;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -18,6 +15,7 @@ import android.util.Log;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -143,14 +141,9 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.6 " + now());
+                    report(StatusProvider.STATUS_URI, "install", "v4.1.7 " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
-                    // 高德冷启动时模块 App 可能仍处于 stopped 状态（被强行停止或
-                    // 安装后从未打开），此时其 ContentProvider 不会被系统拉起，
-                    // readConfig 的 query 失败 -> 用户配置读不到。显式启动一个
-                    // 无界面 Activity 把模块带出 stopped，provider 随即可用。
-                    wakeModuleApp();
                     readConfig();
                     startLocationUpdates();
                     // 自动兼容手机导航(ke4)与车机互联(vd1)：
@@ -547,33 +540,6 @@ public final class HookMain implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * 把模块 App 带出 Android 的 stopped 状态。
-     *
-     * Android 3.1+：被强行停止或从未打开过的应用处于 stopped，系统不会拉起它的
-     * ContentProvider。高德 hook 调 readConfig() 去 query 模块 provider 就会失败，
-     * 用户配置读不到，于是"必须手动打开一次 App 才有声音"。
-     * 唯一能让 stopped 应用恢复的正规途径是显式启动它的 Activity。这里启动一个
-     * Theme.NoDisplay 且立即 finish 的透明 Activity，用户无任何感知。
-     * 调用方是高德（前台应用），加 NEW_TASK 规避后台启动限制。
-     */
-    private static void wakeModuleApp() {
-        if (ctx == null) return;
-        try {
-            Intent i = new Intent();
-            i.setComponent(new ComponentName("com.example.amaplightvoice",
-                    "com.example.amaplightvoice.BootstrapActivity"));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-            ctx.startActivity(i);
-            appendLog("woke module app out of stopped state");
-        } catch (Throwable t) {
-            // 部分 ROM 禁止后台应用启动外部 Activity；失败也无害：
-            // 定时刷新的 readConfig 仍会在模块被打开后读到配置。
-            appendLog("wake module app failed: " + t);
-        }
-    }
-
     /** 普通手机导航状态机 what=1 -> ke4$a 注册。 */
     private static void forceKe4() {
         forceState(1, false, "ke4");
@@ -935,20 +901,32 @@ public final class HookMain implements IXposedHookLoadPackage {
         }
     }
 
-    /** 从 /config 读取用户勾选、播报开关、语音类型。 */
+    /**
+     * 直接读取模块 SharedPreferences 文件（不再走 ContentProvider）。
+     *
+     * ContentProvider 依赖模块进程存活：模块若处于 stopped 状态（被强行停止或
+     * 从未打开），系统不会拉起它，高德侧 query 失败，配置读不到。XSharedPreferences
+     * 由 LSPosed 框架以高权限直接从磁盘读文件，跟模块进程是否存活、是否 stopped
+     * 完全无关——无需 Activity 跳转，也不会被后台启动限制拦截。
+     */
+    private static XSharedPreferences cfgPrefs;
+
+    /** 从 module_config.xml 读取用户勾选、播报开关、语音类型。 */
     private static void readConfig() {
-        if (ctx == null) return;
-        try (Cursor c = ctx.getContentResolver().query(StatusProvider.CONFIG_URI,
-                null, null, null, null)) {
-            if (c == null || !c.moveToFirst()) return;
-            String sel = col(c, "selected");
-            String sp = col(c, "speakEnabled");
-            String vm = col(c, "voiceMode");
-            String om = col(c, "clockOffsetMode");
-            String ov = col(c, "clockOffsetSec");
-            String ag = col(c, "gpsSpeedGate");
-            String al = col(c, "gpsSpeedLimitKmh");
-            String as = col(c, "allStreams");
+        try {
+            if (cfgPrefs == null) {
+                cfgPrefs = new XSharedPreferences("com.example.amaplightvoice", "module_config");
+            }
+            // UI 写入后需重新加载才能看到最新值
+            cfgPrefs.reload();
+            String sel = cfgPrefs.getString("selected", null);
+            String sp = cfgPrefs.getString("speakEnabled", null);
+            String vm = cfgPrefs.getString("voiceMode", null);
+            String om = cfgPrefs.getString("clockOffsetMode", null);
+            String ov = cfgPrefs.getString("clockOffsetSec", null);
+            String ag = cfgPrefs.getString("gpsSpeedGate", null);
+            String al = cfgPrefs.getString("gpsSpeedLimitKmh", null);
+            String as = cfgPrefs.getString("allStreams", null);
 
             // 读数校正：manual=用 UI 秒数（播报与监控共用），auto=原有自学习
             boolean manual = "manual".equals(om);
@@ -1035,13 +1013,6 @@ public final class HookMain implements IXposedHookLoadPackage {
             }
         } catch (Throwable ignored) {
         }
-    }
-
-    private static String col(Cursor c, String name) {
-        int i = c.getColumnIndex(name);
-        if (i < 0) return "";
-        String v = c.getString(i);
-        return v == null ? "" : v;
     }
 
     private static void appendLog(String line) {
