@@ -46,7 +46,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
     // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
-    private static final String VERSION = "v4.2.1";
+    private static final String VERSION = "v4.2.2";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
@@ -937,57 +937,92 @@ public final class HookMain implements IXposedHookLoadPackage {
      * 由 LSPosed 框架以高权限直接从磁盘读文件，跟模块进程是否存活、是否 stopped
      * 完全无关——无需 Activity 跳转，也不会被后台启动限制拦截。
      */
-    private static XSharedPreferences cfgPrefs;
+    private static XSharedPreferences cfgPrefs;      // LSPosed 管理路径（声明 xposedsharedprefs 后）
+    private static XSharedPreferences cfgPrefsLegacy; // 老路径 /data/data/<pkg>/shared_prefs
 
-    // 配置字段顺序，XSP 与 provider 兜底共用
+    // 配置字段顺序，各读取路径共用
     private static final String[] CFG_KEYS = new String[]{
             "selected", "speakEnabled", "voiceMode", "clockOffsetMode",
             "clockOffsetSec", "gpsSpeedGate", "gpsSpeedLimitKmh", "allStreams"
     };
 
     /**
-     * 读配置：优先 XSharedPreferences 直读文件；若 XSP 不可用（个别 LSPosed/ROM
-     * 权限差异）则退回 ContentProvider。返回数组顺序同 {@link #CFG_KEYS}。
+     * 读配置：三条路径逐字段合并，任意一条读到即用。
+     *
+     * 背景：真机上 hook 侧曾长期读不到配置，必须手动开一次模块 App 才生效——
+     * 原因是不同 LSPosed 版本对模块 prefs 的存放路径处理不一致：
+     *  - 有的把写入重定向到 LSPosed 管理目录（serviceClient.getPrefsPath）
+     *  - 有的仍写在 /data/data/<pkg>/shared_prefs 老路径
+     * XSharedPreferences 在文件不可读时不抛异常，只静默返回 null，单靠一条路径
+     * 无法判断是真没配置还是读错了地方。这里同时读三处，逐字段取第一个非空值：
+     *  1) XSP(pkg,name)  —— 声明 xposedsharedprefs 后走 LSPosed 管理路径
+     *  2) XSP(File) 老路径 —— 覆盖未重定向写入的 LSPosed
+     *  3) ContentProvider —— 模块进程存活时的最后兜底
+     * 三条路径指向的通常是同一份配置，逐字段合并不会混用不同版本的值。
      */
     private static String[] loadConfigValues() {
         String[] out = new String[CFG_KEYS.length];
-        // 主路径：XSharedPreferences
+
+        // 路径 1：XSharedPreferences(pkg, name) —— 有 xposedsharedprefs meta 时走管理目录
         try {
             if (cfgPrefs == null) {
                 cfgPrefs = new XSharedPreferences("com.example.amaplightvoice", "module_config");
             }
             cfgPrefs.reload();
-            boolean hasAny = false;
-            for (int i = 0; i < CFG_KEYS.length; i++) {
-                out[i] = cfgPrefs.getString(CFG_KEYS[i], null);
-                if (out[i] != null && out[i].length() > 0) hasAny = true;
-            }
-            // XSP 文件存在且读到内容才直接返回。LSPosed 的 XSharedPreferences
-            // 在文件不可读时不会抛异常，只会静默返回默认值，必须靠下面的 provider
-            // 二次校验识别这种“假成功”。
-            if (hasAny) return out;
+            mergeXsp(out, cfgPrefs);
         } catch (Throwable t) {
-            appendLog("XSP read failed, fallback to provider: " + t);
+            appendLog("XSP(managed) read failed: " + t);
         }
-        // 兜底：ContentProvider（模块进程存活时可用）。若它读到了值，说明 XSP
-        // 是静默失败，采用 provider；两者都空则是用户尚未保存过配置，用默认值。
-        if (ctx == null) return out;
-        try (android.database.Cursor c = ctx.getContentResolver().query(
-                StatusProvider.CONFIG_URI, null, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                String[] fb = new String[CFG_KEYS.length];
-                boolean hasAny = false;
-                for (int i = 0; i < CFG_KEYS.length; i++) {
-                    int idx = c.getColumnIndex(CFG_KEYS[i]);
-                    fb[i] = idx >= 0 ? c.getString(idx) : null;
-                    if (fb[i] != null && fb[i].length() > 0) hasAny = true;
+
+        // 路径 2：显式老路径文件，兼容把 prefs 写在 /data/data 下的 LSPosed/ROM
+        if (!allFilled(out)) {
+            try {
+                if (cfgPrefsLegacy == null) {
+                    File legacy = new File("/data/data/com.example.amaplightvoice/shared_prefs/module_config.xml");
+                    if (!legacy.exists()) {
+                        legacy = new File("/data/user/0/com.example.amaplightvoice/shared_prefs/module_config.xml");
+                    }
+                    cfgPrefsLegacy = new XSharedPreferences(legacy);
                 }
-                // 只在确认 provider 有值时整体替换，避免半套配置
-                if (hasAny) return fb;
+                cfgPrefsLegacy.reload();
+                mergeXsp(out, cfgPrefsLegacy);
+            } catch (Throwable t) {
+                appendLog("XSP(legacy) read failed: " + t);
             }
-        } catch (Throwable ignored) {
+        }
+
+        // 路径 3：ContentProvider —— 模块进程存活时可用，补齐前两条路径没读到的字段
+        if (!allFilled(out) && ctx != null) {
+            try (android.database.Cursor c = ctx.getContentResolver().query(
+                    StatusProvider.CONFIG_URI, null, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    for (int i = 0; i < CFG_KEYS.length; i++) {
+                        if (out[i] != null) continue;
+                        int idx = c.getColumnIndex(CFG_KEYS[i]);
+                        if (idx >= 0) {
+                            String v = c.getString(idx);
+                            if (v != null && v.length() > 0) out[i] = v;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return out;
+    }
+
+    /** 把 XSP 中尚未取到的字段合并进 out（不覆盖已有值）。 */
+    private static void mergeXsp(String[] out, XSharedPreferences prefs) {
+        for (int i = 0; i < CFG_KEYS.length; i++) {
+            if (out[i] != null) continue;
+            String v = prefs.getString(CFG_KEYS[i], null);
+            if (v != null && v.length() > 0) out[i] = v;
+        }
+    }
+
+    private static boolean allFilled(String[] arr) {
+        for (String s : arr) if (s == null) return false;
+        return true;
     }
 
     /** 从配置读取用户勾选、播报开关、语音类型。 */

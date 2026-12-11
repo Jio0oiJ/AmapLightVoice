@@ -37,6 +37,12 @@
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
+        <!-- 让 XSharedPreferences 走 LSPosed 管理目录（serviceClient.getPrefsPath），
+             而非硬编码的 /data/data/<pkg>/shared_prefs 老路径。老路径在 enforcing
+             SELinux / 多用户下读不到且静默返回空，导致 hook 侧配置全丢。 -->
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposedscope" />
