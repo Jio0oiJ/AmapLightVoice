@@ -46,12 +46,12 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
     // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
-    private static final String VERSION = "v4.2.0";
+    private static final String VERSION = "v4.2.1";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
     private static final ArrayDeque<String> eventLog = new ArrayDeque<>();
-    private static Context ctx;
+    private static volatile Context ctx;
 
     // 播报状态：红灯剩余 5 秒时只播放一次选定语音（预留“倒计时”三字与播放延时）
     private static final int TRIGGER_REMAIN = 5;
@@ -283,7 +283,10 @@ public final class HookMain implements IXposedHookLoadPackage {
             XposedHelpers.findAndHookMethod(clazz, "onNaviEvent", String.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
-                    if (p.args != null && p.args.length > 0) {
+                    if (p.args != null && p.args.length > 0
+                            && p.args[0] instanceof String) {
+                        // 不做 instanceof 判断的话，非 String 参数会在 onEvent 的
+                        // try 之外抛 ClassCastException，直接打断高德回调。
                         onEvent((String) p.args[0], name);
                     }
                 }

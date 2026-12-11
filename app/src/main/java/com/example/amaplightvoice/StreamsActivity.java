@@ -315,7 +315,9 @@ public final class StreamsActivity extends Activity {
                     selected.add("26034");
                     selected.add("26403");
                     selected.add("26035");
-                } else if (!"all".equals(sel)) {
+                } else if ("all".equals(sel)) {
+                    selected.add("all");
+                } else {
                     for (String p : sel.split(",")) {
                         if (!TextUtils.isEmpty(p.trim())) selected.add(p.trim());
                     }
@@ -350,6 +352,13 @@ public final class StreamsActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 把 "all" 占位符展开为当前已显示的具体流，供单条取消使用。 */
+    private void expandAllIfNeeded() {
+        if (!selected.contains("all")) return;
+        selected.remove("all");
+        for (String k : boxes.keySet()) selected.add(k);
     }
 
     private void saveConfig() {
@@ -421,6 +430,10 @@ public final class StreamsActivity extends Activity {
                     box.setOnCheckedChangeListener((b, v) -> {
                         if (loading) return;
                         String k = (String) b.getTag();
+                        // "all" 是占位符。用户第一次取消某条流时必须展开成
+                        // 具体流列表，否则 selected 仍为空，saveConfig 会写回 all，
+                        // 表现为“取消勾选无效”。
+                        expandAllIfNeeded();
                         if (v) selected.add(k); else selected.remove(k);
                         saveConfig();
                     });
