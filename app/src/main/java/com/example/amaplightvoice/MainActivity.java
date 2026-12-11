@@ -81,7 +81,7 @@ public final class MainActivity extends Activity {
         root.addView(header, lp());
         TextView appName = text("高德红绿灯语音提醒", 20, Color.WHITE, true);
         header.addView(appName, lp());
-        TextView appSub = text("v4.1.5 · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
+        TextView appSub = text(appVersion() + " · 红灯剩 5 秒播报 · 数据超时 5 秒显示 -", 12,
                 0xFFE0F2FE, false);
         appSub.setPadding(0, dp(4), 0, 0);
         header.addView(appSub, lp());
@@ -263,10 +263,7 @@ public final class MainActivity extends Activity {
         int mediaMax = am == null ? -1 : am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
 
         // hook 上报的版本落后于当前 APK 时，提示需强制停止高德重启（新代码才会被加载）
-        String appVer = "v?";
-        try {
-            appVer = "v" + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Throwable ignored) { }
+        String appVer = appVersion();
         String moduleText = install;
         if (install != null && !install.contains(appVer)) {
             moduleText = install + " ⚠需重启高德";
@@ -457,5 +454,14 @@ public final class MainActivity extends Activity {
 
     private static String now() {
         return new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
+    }
+
+    /** 从 PackageManager 读当前 APK 版本，避免 UI 硬编码版本号。 */
+    private String appVersion() {
+        try {
+            return "v" + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+            return "v?";
+        }
     }
 }

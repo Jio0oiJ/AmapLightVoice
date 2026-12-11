@@ -45,6 +45,8 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TAG = "AmapLightVoice";
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
+    // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
+    private static final String VERSION = "v4.1.8";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
@@ -141,7 +143,7 @@ public final class HookMain implements IXposedHookLoadPackage {
                 if (ctx == null && p.thisObject instanceof Context) {
                     ctx = (Context) p.thisObject;
                     log("Application onCreate, context ready");
-                    report(StatusProvider.STATUS_URI, "install", "v4.1.7 " + now());
+                    report(StatusProvider.STATUS_URI, "install", VERSION + " " + now());
                     clearStaleVoiceCache();
                     startFlushScheduler();
                     readConfig();
@@ -770,6 +772,10 @@ public final class HookMain implements IXposedHookLoadPackage {
                     text = sb.toString();
                 }
                 if (text.length() > 24000) text = text.substring(text.length() - 24000);
+                // install 只在 Application.onCreate 上报一次；若当时模块处于 stopped，
+                // insert 会失败且再无机会重试，首页永久显示"未收到模块上报/需重启高德"。
+                // 每秒检查一次：缺失或版本不符才补报，避免无谓写入。
+                ensureInstallReported();
                 report(StatusProvider.STATUS_URI, "events", text);
                 report(StatusProvider.STATUS_URI, "event", String.valueOf(eventCount.get()));
                 report(StatusProvider.STATUS_URI, "tick", now());
@@ -911,22 +917,59 @@ public final class HookMain implements IXposedHookLoadPackage {
      */
     private static XSharedPreferences cfgPrefs;
 
-    /** 从 module_config.xml 读取用户勾选、播报开关、语音类型。 */
-    private static void readConfig() {
+    // 配置字段顺序，XSP 与 provider 兜底共用
+    private static final String[] CFG_KEYS = new String[]{
+            "selected", "speakEnabled", "voiceMode", "clockOffsetMode",
+            "clockOffsetSec", "gpsSpeedGate", "gpsSpeedLimitKmh", "allStreams"
+    };
+
+    /**
+     * 读配置：优先 XSharedPreferences 直读文件；若 XSP 不可用（个别 LSPosed/ROM
+     * 权限差异）则退回 ContentProvider。返回数组顺序同 {@link #CFG_KEYS}。
+     */
+    private static String[] loadConfigValues() {
+        // 主路径：XSharedPreferences
         try {
             if (cfgPrefs == null) {
                 cfgPrefs = new XSharedPreferences("com.example.amaplightvoice", "module_config");
             }
-            // UI 写入后需重新加载才能看到最新值
             cfgPrefs.reload();
-            String sel = cfgPrefs.getString("selected", null);
-            String sp = cfgPrefs.getString("speakEnabled", null);
-            String vm = cfgPrefs.getString("voiceMode", null);
-            String om = cfgPrefs.getString("clockOffsetMode", null);
-            String ov = cfgPrefs.getString("clockOffsetSec", null);
-            String ag = cfgPrefs.getString("gpsSpeedGate", null);
-            String al = cfgPrefs.getString("gpsSpeedLimitKmh", null);
-            String as = cfgPrefs.getString("allStreams", null);
+            String[] out = new String[CFG_KEYS.length];
+            for (int i = 0; i < CFG_KEYS.length; i++) {
+                out[i] = cfgPrefs.getString(CFG_KEYS[i], null);
+            }
+            return out;
+        } catch (Throwable t) {
+            appendLog("XSP read failed, fallback to provider: " + t);
+        }
+        // 兜底：ContentProvider（模块进程存活时可用）
+        String[] out = new String[CFG_KEYS.length];
+        if (ctx == null) return out;
+        try (android.database.Cursor c = ctx.getContentResolver().query(
+                StatusProvider.CONFIG_URI, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                for (int i = 0; i < CFG_KEYS.length; i++) {
+                    int idx = c.getColumnIndex(CFG_KEYS[i]);
+                    out[i] = idx >= 0 ? c.getString(idx) : null;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    /** 从配置读取用户勾选、播报开关、语音类型。 */
+    private static void readConfig() {
+        try {
+            String[] vals = loadConfigValues();
+            String sel = vals[0];
+            String sp = vals[1];
+            String vm = vals[2];
+            String om = vals[3];
+            String ov = vals[4];
+            String ag = vals[5];
+            String al = vals[6];
+            String as = vals[7];
 
             // 读数校正：manual=用 UI 秒数（播报与监控共用），auto=原有自学习
             boolean manual = "manual".equals(om);
@@ -1065,6 +1108,27 @@ public final class HookMain implements IXposedHookLoadPackage {
             values.put(key, value);
             ctx.getContentResolver().insert(uri, values);
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** 定时补报 install：模块脱离 stopped 后自愈，避免首页永久"未收到上报"。 */
+    private static void ensureInstallReported() {
+        if (ctx == null) return;
+        try (android.database.Cursor c = ctx.getContentResolver().query(
+                StatusProvider.STATUS_URI, null, null, null, null)) {
+            String cur = "";
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex("install");
+                if (i >= 0) {
+                    String v = c.getString(i);
+                    cur = v == null ? "" : v;
+                }
+            }
+            if (!cur.contains(VERSION)) {
+                report(StatusProvider.STATUS_URI, "install", VERSION + " " + now());
+            }
+        } catch (Throwable ignored) {
+            // stopped 状态下 query 会失败；模块恢复后下一秒自动重试
         }
     }
 
