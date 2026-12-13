@@ -46,7 +46,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
     // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
-    private static final String VERSION = "v4.2.3";
+    private static final String VERSION = "v4.2.4";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
@@ -608,11 +608,11 @@ public final class HookMain implements IXposedHookLoadPackage {
         return max;
     }
 
-    /** GPS 低速门槛：勾选后须有新鲜带速度定位，且所有新鲜定位的最大速度都 < 阈值才播报。 */
+    /** GPS 低速门槛：有速度时须 < 阈值才播报；无有效速度则放行（照常播报）。 */
     private static boolean gpsAllowsSpeak() {
         if (!gpsSpeedGate) return true;
         float kmh = freshMaxSpeedKmh();
-        if (kmh < 0f) return false; // 无有效定位：宁可漏报不误报
+        if (kmh < 0f) return true; // 定位不带速度：放行，照常播报
         return kmh < gpsSpeedLimitKmh;
     }
 
