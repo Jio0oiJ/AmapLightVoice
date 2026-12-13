@@ -92,9 +92,9 @@ public final class StreamsActivity extends Activity {
         root.addView(cbSpeak);
 
         cbGpsGate = new CheckBox(this);
-        cbGpsGate.setText("启用 GPS 限速（无有效定位 / 定位不带速度则不播报）");
-        cbGpsGate.setChecked(false);
-        cbGpsGate.setOnCheckedChangeListener((b, v) -> saveConfig());
+        cbGpsGate.setText("GPS 限速已固定开启：车速 < 3 km/h 才播报（写死，不可修改）");
+        cbGpsGate.setChecked(true);
+        cbGpsGate.setEnabled(false);
         root.addView(cbGpsGate);
 
         LinearLayout gpsRow = new LinearLayout(this);
@@ -109,16 +109,7 @@ public final class StreamsActivity extends Activity {
         sbGpsLimit = new SeekBar(this);
         sbGpsLimit.setMax(29); // 1~30 km/h
         sbGpsLimit.setProgress(gpsSpeedLimit - 1);
-        sbGpsLimit.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
-                if (!fromUser) return;
-                gpsSpeedLimit = progress + 1;
-                gpsLimitValue.setText(gpsSpeedLimit + " km/h");
-                saveConfig();
-            }
-            @Override public void onStartTrackingTouch(SeekBar s) { }
-            @Override public void onStopTrackingTouch(SeekBar s) { }
-        });
+        sbGpsLimit.setEnabled(false); // 阈值写死为 3，不允许调整
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         gpsLabel.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -325,14 +316,9 @@ public final class StreamsActivity extends Activity {
                 cbSpeak.setOnCheckedChangeListener(null);
                 cbSpeak.setChecked(!"0".equals(val(c, "speakEnabled")));
                 cbSpeak.setOnCheckedChangeListener((b, v) -> saveConfig());
-                cbGpsGate.setOnCheckedChangeListener(null);
-                cbGpsGate.setChecked("1".equals(val(c, "gpsSpeedGate")));
-                cbGpsGate.setOnCheckedChangeListener((b, v) -> saveConfig());
-                try {
-                    String lim = val(c, "gpsSpeedLimitKmh");
-                    int lv = Integer.parseInt(lim == null ? "" : lim.trim());
-                    if (lv >= 1 && lv <= 30) gpsSpeedLimit = lv;
-                } catch (Throwable ignored) { }
+                // GPS 限速写死：固定开启 + 3 km/h，不从配置读取
+                cbGpsGate.setChecked(true);
+                gpsSpeedLimit = 3;
                 sbGpsLimit.setProgress(gpsSpeedLimit - 1);
                 gpsLimitValue.setText(gpsSpeedLimit + " km/h");
                 rgVoice.setOnCheckedChangeListener(null);

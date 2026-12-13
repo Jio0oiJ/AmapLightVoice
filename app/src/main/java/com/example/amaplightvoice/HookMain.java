@@ -46,7 +46,7 @@ public final class HookMain implements IXposedHookLoadPackage {
     private static final String TARGET = "com.autonavi.minimap";
     private static final String NAVI_MANAGER = "com.autonavi.jni.eyrie.amap.tbt.NaviManager";
     // 统一版本标识：install 上报与 UI 显示共用，避免多处硬编码不一致
-    private static final String VERSION = "v4.2.2";
+    private static final String VERSION = "v4.2.3";
 
     private static final Set<String> hooked = new HashSet<>();
     private static final Set<String> registered = new HashSet<>();
@@ -115,8 +115,10 @@ public final class HookMain implements IXposedHookLoadPackage {
         selectedStreams.add("26035");
     }
     private static volatile boolean speakEnabled = true;   // 配置为空即默认启用
-    private static volatile boolean gpsSpeedGate = false;  // 勾选后仅低速播报
-    private static volatile int gpsSpeedLimitKmh = 3;      // 用户可调限速，默认 3 km/h
+    // 写死：行驶门控强制开启，阈值固定 3 km/h，不再依赖配置读取。
+    // 冷启动配置读不到时旧值会退回 false 导致行驶中照播，这里从根上堵死。
+    private static volatile boolean gpsSpeedGate = true;   // 强制仅低速播报
+    private static volatile int gpsSpeedLimitKmh = 3;      // 固定 3 km/h
     private static MediaPlayer mediaPlayer;   // 单例，避免重叠播放
     private static LocationManager locationManager;
     // 分 provider 记录速度：NETWORK 定位时间戳常更新但速度是估算值(多为0)，
@@ -1080,11 +1082,9 @@ public final class HookMain implements IXposedHookLoadPackage {
             else if (VOICE_GREENSOON.equals(vm)) voiceMode = VOICE_GREENSOON;
             else if (VOICE_COUNTDOWN.equals(vm)) voiceMode = VOICE_COUNTDOWN;
             speakEnabled = !"0".equals(sp); // 空/1 = 启用
-            gpsSpeedGate = "1".equals(ag);
-            try {
-                int lim = Integer.parseInt(al == null ? "" : al.trim());
-                if (lim >= 1 && lim <= 30) gpsSpeedLimitKmh = lim;
-            } catch (Throwable ignored) { }
+            // GPS 门控与阈值写死在程序里，不读配置：避免冷启动配置读不到时退回
+            // false 导致行驶中照播。ag/al 保留兼容读取但不覆盖固定值。
+            // gpsSpeedGate 与 gpsSpeedLimitKmh 见字段定义处（true / 3km/h）。
 
             // 权威流被取消勾选时立即 relinquish，避免等 10 秒超时才换流。
             // 在锁内取判断结果，避免遍历与 UI/调度线程并发修改 selectedStreams。
